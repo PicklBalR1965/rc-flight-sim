@@ -505,7 +505,74 @@ var GFX = (function () {
       if (ch) m.instanceMatrix.needsUpdate = true; } };
   }
 
-  return { mat: mat, glassMat: glassMat, boxM: boxM, batch: batch, clumps: clumps, tufts: tufts, surfTex: surfTex, engine: engine, setup: setup, follow: follow, upgrade: upgrade, grainTex: grainTex, forest: forest, lowEnd: lowEnd };
+
+  // ================= Model kit: smooth shaped bodies, airfoil wings, real tires (shared by every vehicle and aircraft) =================
+  var KIT = (function () {
+    function geo(p, n, u, ix) { var g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(p, 3)); if (n) g.setAttribute('normal', new THREE.Float32BufferAttribute(n, 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute(u, 2)); g.setIndex(ix); return g; }
+    function merge(list) { var p = [], n = [], u = [], ix = []; list.forEach(function (g) { var o = p.length / 3, a = g.attributes, i; for (i = 0; i < a.position.array.length; i++) { p.push(a.position.array[i]); n.push(a.normal.array[i]); } for (i = 0; i < a.position.count * 2; i++) u.push(a.uv ? a.uv.array[i] : 0); if (g.index) for (i = 0; i < g.index.count; i++) ix.push(o + g.index.array[i]); else for (i = 0; i < a.position.count; i++) ix.push(o + i); }); return geo(p, n, u, ix); }
+    // box with softly rounded edges
+    function rbox(w, h, d, r) {
+      var g = new THREE.BoxGeometry(w, h, d, 3, 3, 3), P = g.attributes.position, N = g.attributes.normal, H = [w / 2, h / 2, d / 2], v = [0, 0, 0]; r = Math.min(r === undefined ? 0.05 : r, Math.min(w, h, d) * 0.35);
+      for (var i = 0; i < P.count; i++) { v = [P.getX(i), P.getY(i), P.getZ(i)]; var q = [], l = 0, k; for (k = 0; k < 3; k++) { var t = v[k] / H[k], a = Math.abs(t); v[k] = a < 0.01 ? 0 : (a > 0.9 ? H[k] : H[k] - r) * (t < 0 ? -1 : 1); var c = Math.max(-H[k] + r, Math.min(H[k] - r, v[k])); q[k] = v[k] - c; v[k] = c; l += q[k] * q[k]; } l = Math.sqrt(l) || 1; P.setXYZ(i, v[0] + q[0] / l * r, v[1] + q[1] / l * r, v[2] + q[2] / l * r); N.setXYZ(i, q[0] / l, q[1] / l, q[2] / l); }
+      return g;
+    }
+    // skin stretched over cross sections along z: [z, y, halfWidth, topHeight, bottomHeight, squareness]
+    function loft(S, seg) {
+      seg = seg || 24; var p = [], u = [], ix = [], R = seg + 1, i, j, z0 = S[0][0], z1 = S[S.length - 1][0];
+      S.forEach(function (s) { for (j = 0; j <= seg; j++) { var a = j / seg * Math.PI * 2, c = Math.cos(a), q = Math.sin(a), e = 2 / (s[5] || 2), x = s[2] * Math.pow(Math.abs(c), e) * (c < 0 ? -1 : 1), y = (q > 0 ? s[3] : s[4]) * Math.pow(Math.abs(q), e) * (q < 0 ? -1 : 1); p.push(x, s[1] + y, s[0]); u.push(j / seg, (s[0] - z0) / (z1 - z0)); } });
+      for (i = 0; i < S.length - 1; i++) for (j = 0; j < seg; j++) { var k = i * R + j; ix.push(k, k + 1, k + R, k + 1, k + R + 1, k + R); }
+      var g = geo(p, null, u, ix); g.computeVertexNormals(); var N = g.attributes.normal;
+      for (i = 0; i < S.length; i++) { var a1 = i * R, b1 = a1 + seg, x1 = N.getX(a1) + N.getX(b1), y1 = N.getY(a1) + N.getY(b1), zz = N.getZ(a1) + N.getZ(b1), l = Math.hypot(x1, y1, zz) || 1; N.setXYZ(a1, x1 / l, y1 / l, zz / l); N.setXYZ(b1, x1 / l, y1 / l, zz / l); }
+      function cap(row, s) { var P = [0, S[row][1], S[row][0]], n = [0, 0, s], U = [0.5, row ? 1 : 0], I = []; for (var j = 0; j <= seg; j++) { var o = (row * R + j) * 3; P.push(p[o], p[o + 1], p[o + 2]); n.push(0, 0, s); U.push(j / seg, row ? 1 : 0); if (j < seg) s > 0 ? I.push(0, j + 1, j + 2) : I.push(0, j + 2, j + 1); } return geo(P, n, U, I); }
+      return merge([g, cap(0, -1), cap(S.length - 1, 1)]);
+    }
+    // airfoil surface through stations [x, y, zLeading, zTrailing, thickness]; side: 1, -1, or 0 for both; sym: same top and bottom
+    var AF = [1, 0.8, 0.55, 0.3, 0.12, 0.03, 0];
+    function wing(ST, side, sym) {
+      function one(s) { var p = [], u = [], ix = [], M = AF.length * 2 - 1, i, j; ST.forEach(function (t, q) { for (j = 0; j < M; j++) { var up = j < AF.length, c = up ? AF[j] : AF[M - 1 - j], y = 5 * t[4] * (0.2969 * Math.sqrt(c) - 0.126 * c - 0.3516 * c * c + 0.2843 * c * c * c - 0.1036 * c * c * c * c); if (!up) y *= sym ? -1 : -0.55; p.push(s * t[0], t[1] + y, t[2] + (t[3] - t[2]) * c); u.push(q / (ST.length - 1), c); } });
+        for (i = 0; i < ST.length - 1; i++) for (j = 0; j < M - 1; j++) { var k = i * M + j; if (s > 0) ix.push(k, k + M, k + 1, k + 1, k + M, k + M + 1); else ix.push(k, k + 1, k + M, k + 1, k + M + 1, k + M); }
+        [0, ST.length - 1].forEach(function (r) { var o = p.length / 3, b = r * M; for (j = 0; j < M; j++) { p.push(p[(b + j) * 3], p[(b + j) * 3 + 1], p[(b + j) * 3 + 2]); u.push(0, 0); } for (j = 1; j < M - 1; j++) (s > 0) === (r > 0) ? ix.push(o, o + j + 1, o + j) : ix.push(o, o + j, o + j + 1); });
+        var g = geo(p, null, u, ix); g.computeVertexNormals(); return g; }
+      return side ? one(side) : merge([one(1), one(-1)]);
+    }
+    // vertical fin: stations [height, xOffset, zLeading, zTrailing, thickness]
+    function vfin(ST) { var g = wing(ST, 1, true); g.rotateZ(Math.PI / 2); return g; }
+    function spin(pts, seg, axis) { var g = new THREE.LatheGeometry(pts.map(function (q) { return new THREE.Vector2(Math.max(q[0], 0.00001), q[1]); }), seg || 28), P = g.attributes.position; g.computeVertexNormals(); var N = g.attributes.normal, n = pts.length, l = (seg || 28) * n; for (var i = 0; i < n; i++) { var x = N.getX(i) + N.getX(l + i), y = N.getY(i) + N.getY(l + i), z = N.getZ(i) + N.getZ(l + i), q = Math.hypot(x, y, z) || 1; N.setXYZ(i, x / q, y / q, z / q); N.setXYZ(l + i, x / q, y / q, z / q); } if (axis === 'x') g.rotateZ(-Math.PI / 2); else if (axis === 'z') g.rotateX(Math.PI / 2); return g; }
+    // round tube along a list of points
+    function pipe(pts, r, seg) { var c = pts.length > 2 ? new THREE.CatmullRomCurve3(pts.map(function (q) { return new THREE.Vector3(q[0], q[1], q[2]); }), false, 'catmullrom', 0.2) : new THREE.LineCurve3(new THREE.Vector3().fromArray(pts[0]), new THREE.Vector3().fromArray(pts[1])); return new THREE.TubeGeometry(c, pts.length > 2 ? (pts.length - 1) * 5 : 1, r, seg || 8, false); }
+    // wheel: rounded tire with tread, dished rim, hub bolts. tread: 'ag' tractor bars, 'knob' off-road blocks, 'turf', 'road'
+    var tireG = {};
+    function tire(r, w, tread, rubber, rim, o) {
+      o = o || {}; var ri = r * (o.rim || 0.6), key = [r, w, tread, ri].join(), g = tireG[key];
+      if (!g) { var h = w / 2, e = r - ri, L = [spin([[ri, -h * 0.72], [ri + e * 0.12, -h * 0.9], [ri + e * 0.45, -h], [ri + e * 0.8, -h * 0.94], [r - e * 0.03, -h * 0.76], [r, -h * 0.5], [r, h * 0.5], [r - e * 0.03, h * 0.76], [ri + e * 0.8, h * 0.94], [ri + e * 0.45, h], [ri + e * 0.12, h * 0.9], [ri, h * 0.72]], 36, 'x')], N, i, b;
+        function bar(bw, bh, bd, x, a, yaw) { b = new THREE.BoxGeometry(bw, bh, bd); b.rotateY(yaw); b.translate(x, r + bh * 0.3, 0); b.rotateX(a); L.push(b); }
+        if (tread === 'ag') for (N = 17, i = 0; i < N; i++) { bar(w * 0.62, r * 0.055, r * 0.065, -w * 0.24, i / N * 6.2832, 0.62); bar(w * 0.62, r * 0.055, r * 0.065, w * 0.24, (i + 0.5) / N * 6.2832, -0.62); }
+        else if (tread === 'knob') for (N = 18, i = 0; i < N; i++) { bar(w * 0.26, r * 0.06, r * 0.13, 0, i / N * 6.2832, 0.25); bar(w * 0.3, r * 0.06, r * 0.13, -w * 0.33, (i + 0.5) / N * 6.2832, 0); bar(w * 0.3, r * 0.06, r * 0.13, w * 0.33, (i + 0.5) / N * 6.2832, 0); }
+        else if (tread === 'turf') for (N = 30, i = 0; i < N; i++) { bar(w * 0.2, r * 0.02, r * 0.07, -w * 0.27, i / N * 6.2832, 0.3); bar(w * 0.2, r * 0.02, r * 0.07, 0, (i + 0.5) / N * 6.2832, -0.3); bar(w * 0.2, r * 0.02, r * 0.07, w * 0.27, i / N * 6.2832, 0.3); }
+        g = tireG[key] = merge(L); }
+      var d = w * (o.dish === undefined ? 0.16 : o.dish), H = w * 0.3, E = w * 0.4, rg = [spin([[0, -H], [ri * 0.2, -H], [ri * 0.26, -d], [ri * 0.74, -d], [ri * 0.88, -E], [ri * 1.02, -E], [ri * 1.02, E], [ri * 0.88, E], [ri * 0.74, d], [ri * 0.26, d], [ri * 0.2, H], [0, H]], 28, 'x')], G = new THREE.Group();
+      G.add(new THREE.Mesh(g, rubber), new THREE.Mesh(rg[0], rim)); var K = [], n = o.bolts === undefined ? 6 : o.bolts, q;
+      if (n) { for (var s = -1; s < 2; s += 2) for (q = 0; q < n; q++) { var c = new THREE.CylinderGeometry(ri * 0.045, ri * 0.045, w * 0.06, 6); c.rotateZ(Math.PI / 2); c.translate(s * (d + w * 0.03), Math.cos(q / n * 6.2832) * ri * 0.42, Math.sin(q / n * 6.2832) * ri * 0.42); K.push(c); } }
+      if (o.spokes) for (var s2 = -1; s2 < 2; s2 += 2) for (q = 0; q < o.spokes; q++) { var sp = new THREE.BoxGeometry(w * 0.1, ri * 0.72, ri * (o.sw || 0.13)); sp.translate(s2 * E * 0.85, ri * 0.55, 0); sp.rotateX(q / o.spokes * 6.2832); K.push(sp); }
+      if (K.length) G.add(new THREE.Mesh(merge(K), o.spokeMat || o.boltMat || rim)); return G;
+    }
+    // curved fender over a wheel (axis x): inner radius r, from angle a0 to a1 (0 = straight back, 90 = up)
+    function fender(r, w, a0, a1, lip) { var p = [], u = [], ix = [], n = 16, prof = [[-w / 2, -lip], [-w / 2, 0], [-w * 0.42, 0.02], [w * 0.42, 0.02], [w / 2, 0], [w / 2, -lip]], m = prof.length; for (var i = 0; i <= n; i++) { var a = (a0 + (a1 - a0) * i / n) * Math.PI / 180; for (var j = 0; j < m; j++) { var R = r + prof[j][1]; p.push(prof[j][0], Math.sin(a) * R, -Math.cos(a) * R); u.push(j / m, i / n); } } for (i = 0; i < n; i++) for (j = 0; j < m - 1; j++) { var k = i * m + j; ix.push(k, k + 1, k + m, k + 1, k + m + 1, k + m); } var q = ix.length; for (i = 0; i < q; i += 3) ix.push(ix[i], ix[i + 2], ix[i + 1]); var g = geo(p, null, u, ix.slice(0, q)); g.computeVertexNormals(); var g2 = g.clone(); for (i = 0; i < g2.attributes.normal.array.length; i++) g2.attributes.normal.array[i] *= -1; g2.setIndex(ix.slice(q)); return merge([g, g2]); }
+    // join all the fixed parts of a finished model that share a material, so it draws fast. moving parts (listed in A) stay separate
+    function compact(root, A) {
+      var keep = new Set(); (function walk(v, d) { if (!v || typeof v !== 'object' || d > 3) return; if (v.isObject3D) { keep.add(v); return; } if (Array.isArray(v)) v.forEach(function (x) { walk(x, d + 1); }); })(Object.keys(A).map(function (k) { return A[k]; }), 0);
+      (function group(G) {
+        var B = {}; G.children.slice().forEach(function (o) {
+          if (!o.isMesh || o.children.length || keep.has(o) || Array.isArray(o.material) || o.material.transparent || !o.visible || o.isInstancedMesh) { if (o.children.length || !o.isMesh) group(o); return; }
+          var m = o.material, k = [m.type, m.color ? m.color.getHex() : '', m.map ? m.map.uuid : '', m.metalness, m.roughness, m.side, m.shininess].join('|'), b = B[k] = B[k] || { m: m, g: [] }; o.updateMatrix(); var g = o.geometry.clone(); g.applyMatrix4(o.matrix); if (o.matrix.determinant() < 0 && g.index) { var a = g.index.array; for (var i = 0; i < a.length; i += 3) { var t = a[i]; a[i] = a[i + 1]; a[i + 1] = t; } } b.g.push(g); G.remove(o);
+        });
+        for (var k in B) { var M = new THREE.Mesh(merge(B[k].g), B[k].m); M.castShadow = M.receiveShadow = true; G.add(M); }
+      })(root);
+    }
+    return { rbox: rbox, loft: loft, wing: wing, vfin: vfin, spin: spin, pipe: pipe, tire: tire, fender: fender, merge: merge, compact: compact };
+  })();
+
+  return { KIT: KIT, mat: mat, glassMat: glassMat, boxM: boxM, batch: batch, clumps: clumps, tufts: tufts, surfTex: surfTex, engine: engine, setup: setup, follow: follow, upgrade: upgrade, grainTex: grainTex, forest: forest, lowEnd: lowEnd };
 })();
 
 </script>
@@ -1728,14 +1795,16 @@ var M = {
   ledR: new THREE.MeshBasicMaterial({ color: 0xff2a2a }), ledG: new THREE.MeshBasicMaterial({ color: 0x2aff6a })
 };
 function mesh(geo, mat, x, y, z) { var m = new THREE.Mesh(geo, mat); m.position.set(x || 0, y || 0, z || 0); return m; }
-function box(w, h, d, mat, x, y, z) { return mesh(new THREE.BoxGeometry(w, h, d), mat, x, y, z); }
+function box(w, h, d, mat, x, y, z) { return mesh(Math.min(w, h, d) > 0.013 ? GFX.KIT.rbox(w, h, d, Math.max(w, h, d) * 0.08) : new THREE.BoxGeometry(w, h, d), mat, x, y, z); }
 function shapeOf(pts) { var s = new THREE.Shape(); s.moveTo(pts[0][0], pts[0][1]); for (var i = 1; i < pts.length; i++) s.lineTo(pts[i][0], pts[i][1]); return s; }
 function panel(pts, t, mat) { var g = new THREE.ExtrudeGeometry(shapeOf(pts), { depth: t, bevelEnabled: false }); g.rotateX(Math.PI / 2); g.translate(0, t / 2, 0); return new THREE.Mesh(g, mat); }
 function fin(pts, t, mat) { var g = new THREE.ExtrudeGeometry(shapeOf(pts), { depth: t, bevelEnabled: false }); g.translate(0, 0, -t / 2); g.rotateY(-Math.PI / 2); return new THREE.Mesh(g, mat); }
-function tube(r1, r2, len, mat, x, y, z, sx, sy) { var g = new THREE.CylinderGeometry(r1, r2, len, 14); g.rotateX(Math.PI / 2); if (sx) g.scale(sx, sy, 1); return mesh(g, mat, x, y, z); }
+function tube(r1, r2, len, mat, x, y, z, sx, sy) { var g = new THREE.CylinderGeometry(r1, r2, len, 28); g.rotateX(Math.PI / 2); if (sx) g.scale(sx, sy, 1); return mesh(g, mat, x, y, z); }
 function propeller(r, n, bw) {
   var g = new THREE.Group(), blades = new THREE.Group();
-  for (var i = 0; i < n; i++) { var p = new THREE.Group(); p.rotation.z = i * Math.PI * 2 / n; var b = box(bw || 0.035, r, 0.01, M.prop, 0, r / 2, 0); b.rotation.y = 0.35; p.add(b); blades.add(p); }
+  var c = bw || 0.035, bg = r > 0.6 ? GFX.KIT.wing([[r * 0.04, 0, c * 0.35, -c * 0.35, c * 0.3], [r * 0.12, 0, c * 0.5, -c * 0.5, c * 0.16], [r * 0.97, 0, c * 0.5, -c * 0.5, c * 0.12], [r, 0, c * 0.3, -c * 0.45, c * 0.05]], 1) : GFX.KIT.wing([[r * 0.06, 0, c * 0.35, -c * 0.35, c * 0.4], [r * 0.35, 0, c * 0.62, -c * 0.55, c * 0.24], [r * 0.7, 0, c * 0.55, -c * 0.5, c * 0.16], [r * 0.95, 0, c * 0.34, -c * 0.34, c * 0.1], [r, 0, c * 0.12, -c * 0.16, c * 0.04]], 1), tip = new THREE.BoxGeometry(r * 0.055, c * 0.17, c * 1.02);
+  for (var i = 0; i < n; i++) { var p = new THREE.Group(); p.rotation.z = i * Math.PI * 2 / n; var b = mesh(bg, M.prop); b.rotation.x = Math.PI / 2 - (r > 0.6 ? 0.12 : 0.45); b.add(mesh(tip, M.yellow, r * 0.93, 0, 0)); p.add(b); blades.add(p); }
+  blades.add(mesh(GFX.KIT.spin([[0, -c * 0.5], [c * 0.55, -c * 0.45], [c * 0.6, c * 0.1], [c * 0.35, c * 0.65], [0, c * 0.85]], 18, 'z'), M.silver));
   var disc = new THREE.Mesh(new THREE.CircleGeometry(r, 28), new THREE.MeshBasicMaterial({ color: 0x333333, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide }));
   g.add(blades, disc); g.userData = { blades: blades, disc: disc }; return g;
 }
@@ -1744,232 +1813,151 @@ function wheel(r, x, y, z) { var g = new THREE.CylinderGeometry(r, r, 0.03, 14);
 function leds(root, x, y, z) { root.add(mesh(new THREE.SphereGeometry(0.015, 6, 6), M.ledR, x, y, z), mesh(new THREE.SphereGeometry(0.015, 6, 6), M.ledG, -x, y, z)); }
 function pod(root, x, y, z) { root.add(tube(0.025, 0.025, 0.18, M.dgrey, x, y, z)); }
 
-function buildTrainer() {
-  var root = new THREE.Group(), A = { props: [] };
-  root.add(tube(0.075, 0.035, 0.95, M.cub, 0, 0.02, -0.02, 0.85, 1.2));
-  root.add(tube(0.07, 0.075, 0.12, M.black, 0, 0.02, 0.5, 0.85, 1.2));
-  var p = propeller(0.2, 2); p.position.set(0, 0.02, 0.58); root.add(p); A.props.push(p);
-  root.add(box(0.13, 0.08, 0.2, M.glass, 0, 0.1, 0.22));
-  root.add(box(0.13, 0.012, 0.6, M.black, 0, 0.02, 0.0).translateX(0.0));
-  [-1, 1].forEach(function (s) { var st = box(0.008, 0.008, 0.012, M.black, 0, 0, 0); st.scale.set(1, 1, 1); });
-  root.add(panel([[-0.78, 0.33], [0.78, 0.33], [0.78, 0.09], [-0.78, 0.09]], 0.025, M.cub).translateY(0.14));
-  [-1, 1].forEach(function (s) {
-    var st = box(0.012, 0.012, 0.36, M.black, s * 0.25, 0.04, 0.2); st.rotation.y = s * 0.0; st.rotation.z = s * 1.0; st.rotation.x = 0; st.position.set(s * 0.17, 0.05, 0.22); root.add(st);
-    root.add(box(0.012, 0.17, 0.012, M.black, s * 0.12, -0.12, 0.2), wheel(0.065, s * 0.15, -0.21, 0.2));
-  });
-  A.ailL = hinge(0.5, 0.14, 0.09, box(0.5, 0.018, 0.06, M.cub, 0, 0, -0.03)); A.ailR = hinge(-0.5, 0.14, 0.09, box(0.5, 0.018, 0.06, M.cub, 0, 0, -0.03)); root.add(A.ailL, A.ailR);
-  root.add(panel([[-0.26, -0.38], [0.26, -0.38], [0.26, -0.47], [-0.26, -0.47]], 0.016, M.cub).translateY(0.03));
-  A.elev = hinge(0, 0.03, -0.47, box(0.5, 0.014, 0.05, M.cub, 0, 0, -0.025)); root.add(A.elev);
-  root.add(fin([[-0.34, 0.03], [-0.47, 0.03], [-0.5, 0.22], [-0.42, 0.22]], 0.014, M.cub));
-  A.rud = hinge(0, 0.03, -0.47, box(0.012, 0.19, 0.05, M.cub, 0, 0.095, -0.025)); root.add(A.rud);
-  root.add(wheel(0.025, 0, -0.04, -0.47)); leds(root, 0.78, 0.15, 0.2);
-  A.fpv = new V3(0, 0.16, 0.2); return { root: root, A: A };
+var K3 = GFX.KIT;
+function rod(root, m, a, b, r) { root.add(mesh(K3.pipe([a, b], r, 8), m)); }
+function gloss(c, s) { return new THREE.MeshPhongMaterial({ color: c, shininess: s || 70, specular: 0x555555 }); }
+function decal(w, h, W, H, draw) { return new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshLambertMaterial({ map: canvasTex(W, H, draw), transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2 })); }
+function sideDecal(root, w, h, W, H, draw, x, y, z) { [-1, 1].forEach(function (s) { var p = decal(w, h, W, H, function (c, a, b) { draw(c, a, b, s); }); p.position.set(s * x, y, z); p.rotation.y = s * Math.PI / 2; root.add(p); }); }
+function txt(c, t, w, h, font, col) { c.fillStyle = col; c.font = font; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText(t, w / 2, h / 2 + 2); }
+function gear(root, r, x, y, z, top, m, spats) { // wheel with rounded tire, hub, strut and scissor link
+  var t = K3.tire(r, r * 0.75, 'road', M.rubber, M.silver, { bolts: 0, rim: 0.52 }); t.position.set(x, y, z); root.add(t); if (top !== undefined) { rod(root, M.silver, [x * 0.92, y, z], [x * 0.8, top, z], r * 0.16); rod(root, m || M.dgrey, [x * 0.86, (y + top) / 2, z], [x * 0.8, top, z], r * 0.26); rod(root, M.silver, [x, y, z - r * 0.55], [x, y, z + r * 0.02], r * 0.1); } }
+function cowl(R, L, m, inside, fan) { // jet engine: hollow intake lip, body, nozzle, fan disc with blades and spinner
+  var g = new THREE.Group(); g.add(mesh(K3.spin([[R * 0.62, -L / 2], [R * 0.8, -L * 0.36], [R * 0.98, -L * 0.05], [R, L * 0.28], [R * 0.97, L * 0.45], [R * 0.9, L / 2], [R * 0.82, L * 0.46], [R * 0.8, L * 0.3]], 28, 'z'), m), mesh(new THREE.CircleGeometry(R * 0.82, 24), inside || M.black, 0, 0, L * 0.3), mesh(K3.spin([[0, L * 0.29], [R * 0.24, L * 0.31], [R * 0.16, L * 0.4], [0, L * 0.45]].map(function (q) { return q; }), 16, 'z'), M.silver), mesh(K3.spin([[R * 0.3, -L * 0.62], [R * 0.52, -L * 0.46], [R * 0.6, -L * 0.4]], 20, 'z'), M.dgrey), mesh(new THREE.CircleGeometry(R * 0.6, 20).rotateY(Math.PI), M.black, 0, 0, -L * 0.47));
+  if (fan !== false) for (var i = 0; i < 14; i++) { var b = new THREE.BoxGeometry(R * 0.07, R * 0.56, R * 0.02); b.rotateY(0.6); b.translate(0, R * 0.5, 0); b.rotateZ(i / 14 * 6.2832); g.add(mesh(b, M.grey, 0, 0, L * 0.315)); } return g; }
+function bubble(root, w, h, l, x, y, z, frames) { var g = K3.loft([[-l, 0, w * 0.05, h * 0.05, 0.001, 2], [-l * 0.8, 0, w * 0.55, h * 0.5, 0.001, 2.2], [-l * 0.35, 0, w * 0.95, h * 0.95, 0.001, 2.2], [l * 0.1, 0, w, h, 0.001, 2.2], [l * 0.55, 0, w * 0.82, h * 0.72, 0.001, 2.2], [l * 0.85, 0, w * 0.45, h * 0.3, 0.001, 2], [l, 0, w * 0.06, h * 0.03, 0.001, 2]], 20); root.add(mesh(g, M.glass, x, y, z)); (frames || [0.4]).forEach(function (f) { var k = Math.sqrt(Math.max(0, 1 - f * f * 0.75)); var t = new THREE.TorusGeometry(1, 0.05, 6, 18, Math.PI); t.scale(w * k * 1.02, h * k * 1.02, w * 0.6); root.add(mesh(t, M.dgrey, x, y, z + f * l)); }); }
+function rail(root, m, x, y, z, L, r) { root.add(mesh(K3.spin([[0, -L / 2], [r, -L / 2], [r, L * 0.32], [r * 0.55, L * 0.44], [0, L / 2]], 14, 'z'), m, x, y, z)); for (var i = 0; i < 4; i++) { var f = new THREE.BoxGeometry(r * 0.12, r * 2.1, L * 0.14); f.translate(0, r * 1.2, -L * 0.42); f.rotateZ(i * 1.5708 + 0.785); root.add(mesh(f, m, x, y, z)); } }
+
+function buildTrainer() {   // high-wing Cub
+  var root = new THREE.Group(), A = { props: [] }, cub = gloss(0xf2bd1c, 60);
+  root.add(mesh(K3.loft([[-0.49, 0.045, 0.006, 0.02, 0.02, 3], [-0.3, 0.035, 0.03, 0.045, 0.045, 4], [-0.05, 0.03, 0.055, 0.08, 0.08, 4.5], [0.1, 0.03, 0.066, 0.1, 0.095, 5], [0.28, 0.02, 0.067, 0.1, 0.09, 5], [0.34, 0.01, 0.066, 0.062, 0.085, 4], [0.48, 0.01, 0.062, 0.058, 0.075, 3], [0.545, 0.01, 0.045, 0.045, 0.052, 2.4]], 28), cub));
+  root.add(mesh(new THREE.CircleGeometry(0.03, 20), M.black, 0, 0.012, 0.547)); [-1, 1].forEach(function (s) { root.add(mesh(new THREE.CircleGeometry(0.012, 12), M.black, s * 0.026, -0.015, 0.547)); [0.4, 0.47].forEach(function (z) { root.add(box(0.035, 0.03, 0.045, M.dgrey, s * 0.075, 0.018, z)); for (var f = 0; f < 4; f++) root.add(box(0.042, 0.003, 0.05, M.silver, s * 0.076, 0.006 + f * 0.008, z)); }); rod(root, M.silver, [s * 0.06, -0.01, 0.46], [s * 0.045, -0.085, 0.34], 0.006); });
+  var p = propeller(0.2, 2); p.position.set(0, 0.012, 0.575); root.add(p); A.props.push(p);
+  // glazing
+  var wsn = box(0.118, 0.085, 0.006, M.glass, 0, 0.098, 0.315); wsn.rotation.x = -0.75; root.add(wsn); [-1, 1].forEach(function (s) { root.add(box(0.004, 0.06, 0.12, M.glass, s * 0.0665, 0.088, 0.21), box(0.004, 0.055, 0.1, M.glass, s * 0.063, 0.085, 0.08), box(0.006, 0.07, 0.006, cub, s * 0.067, 0.088, 0.145), box(0.005, 0.003, 0.12, M.black, s * 0.067, 0.045, 0.2)); });
+  // black lightning stripe and registration
+  sideDecal(root, 0.72, 0.075, 720, 75, function (c, w, h, s) { if (s < 0) { c.translate(w, 0); c.scale(-1, 1); } c.fillStyle = '#16181c'; c.beginPath(); c.moveTo(0, 30); c.lineTo(330, 34); c.lineTo(300, 14); c.lineTo(w, 44); c.lineTo(395, 52); c.lineTo(425, 66); c.lineTo(0, 44); c.fill(); }, 0.0695, 0.025, 0.12);
+  // fabric wing with rounded tips, ribs, struts
+  root.add(mesh(K3.wing([[0, 0.14, 0.33, 0.09, 0.034], [0.7, 0.14, 0.33, 0.09, 0.034], [0.76, 0.14, 0.31, 0.11, 0.026], [0.785, 0.14, 0.27, 0.15, 0.01]], 0), cub)); for (var r = 0; r < 9; r++) [-1, 1].forEach(function (s) { root.add(box(0.004, 0.0035, 0.19, cub, s * (0.08 + r * 0.08), 0.1605, 0.225)); });
+  sideDecal(root, 0.01, 0.01, 8, 8, function () {}, 0.01, 0, 0); var n = decal(0.42, 0.12, 420, 120, function (c, w, h) { txt(c, 'N1965C', w, h, 'bold 92px Arial', '#16181c'); }); n.rotation.set(-Math.PI / 2, 0, Math.PI); n.position.set(-0.42, 0.1645, 0.21); root.add(n);
+  [-1, 1].forEach(function (s) { rod(root, M.black, [s * 0.062, -0.055, 0.24], [s * 0.43, 0.13, 0.28], 0.006); rod(root, M.black, [s * 0.062, -0.055, 0.21], [s * 0.43, 0.13, 0.15], 0.006); rod(root, M.black, [s * 0.05, -0.06, 0.26], [s * 0.15, -0.21, 0.2], 0.007); rod(root, M.black, [s * 0.05, -0.06, 0.12], [s * 0.15, -0.21, 0.2], 0.007); rod(root, M.black, [0, -0.1, 0.2], [s * 0.15, -0.21, 0.2], 0.005); gear(root, 0.068, s * 0.165, -0.208, 0.2); });
+  A.ailL = hinge(0.5, 0.14, 0.09, box(0.5, 0.012, 0.06, cub, 0, 0, -0.03)); A.ailR = hinge(-0.5, 0.14, 0.09, box(0.5, 0.012, 0.06, cub, 0, 0, -0.03)); root.add(A.ailL, A.ailR);
+  root.add(mesh(K3.wing([[0, 0.045, -0.36, -0.47, 0.012], [0.18, 0.045, -0.385, -0.47, 0.011], [0.25, 0.045, -0.42, -0.47, 0.008]], 0, true), cub)); A.elev = hinge(0, 0.045, -0.47, mesh(K3.wing([[0, 0, 0, -0.055, 0.01], [0.2, 0, 0, -0.055, 0.009], [0.255, 0, 0, -0.03, 0.006]], 0, true), cub)); root.add(A.elev);
+  root.add(mesh(K3.vfin([[0.05, 0, -0.34, -0.47, 0.012], [0.14, 0, -0.4, -0.47, 0.01], [0.2, 0, -0.44, -0.47, 0.007]]), cub)); A.rud = hinge(0, 0.03, -0.47, mesh(K3.vfin([[0, 0, 0, -0.05, 0.011], [0.1, 0, 0, -0.075, 0.01], [0.17, 0, 0, -0.06, 0.008], [0.2, 0, 0, -0.02, 0.005]]), cub)); root.add(A.rud);
+  gear(root, 0.026, 0, -0.035, -0.47); rod(root, M.black, [0, 0.03, -0.42], [0, -0.03, -0.47], 0.005); leds(root, 0.785, 0.145, 0.21); A.fpv = new V3(0, 0.16, 0.2); return { root: root, A: A };
 }
 
-function buildSeaplane() {
-  var root = new THREE.Group(), A = { props: [] };
-  var hullTex = canvasTex(512, 128, function (x) {
-    x.fillStyle = '#f3f3f1'; x.fillRect(0, 0, 512, 128);
-    x.fillStyle = '#1d2029'; x.beginPath(); x.moveTo(30, 52); x.lineTo(380, 52); x.lineTo(470, 22); x.lineTo(500, 22); x.lineTo(400, 70); x.lineTo(30, 70); x.fill();
-    x.fillStyle = '#d42a2a'; x.beginPath(); x.moveTo(30, 78); x.lineTo(405, 78); x.lineTo(505, 36); x.lineTo(510, 46); x.lineTo(412, 90); x.lineTo(30, 90); x.fill();
-  });
-  hullTex.repeat.set(1 / 1.17, 1 / 0.18); hullTex.offset.set(0.55 / 1.17, 0.1 / 0.18);
-  var hullMat = new THREE.MeshLambertMaterial({ map: hullTex }), hs = new THREE.Shape();
-  hs.moveTo(-0.55, -0.02); hs.lineTo(-0.55, 0.08); hs.lineTo(0.45, 0.08); hs.quadraticCurveTo(0.62, 0.08, 0.62, 0.0);
-  hs.quadraticCurveTo(0.6, -0.1, 0.35, -0.1); hs.lineTo(-0.05, -0.1); hs.lineTo(-0.05, -0.07); hs.lineTo(-0.55, -0.02);
-  var hg = new THREE.ExtrudeGeometry(hs, { depth: 0.14, bevelEnabled: true, bevelThickness: 0.02, bevelSize: 0.02, bevelSegments: 2 });
-  hg.translate(0, 0, -0.07); hg.rotateY(-Math.PI / 2);
-  [-1, 1].forEach(function (s) { var h = new THREE.Mesh(hg, [hullMat, M.white]); h.position.x = s * 0.33; root.add(h); });
-  root.add(box(0.52, 0.035, 0.46, M.white, 0, 0.06, 0.06), box(0.24, 0.12, 0.52, M.white, 0, 0.14, 0.08), box(0.05, 0.03, 0.06, M.black, 0, 0.215, -0.05));
-  [-1, 1].forEach(function (s) { root.add(box(0.1, 0.1, 0.2, M.white, s * 0.13, 0.24, 0.3)); var p = propeller(0.17, 2); p.position.set(s * 0.13, 0.24, 0.42); root.add(p); A.props.push(p); });
-  var finTex = canvasTex(256, 192, function (x, w, h) { x.fillStyle = '#f3f3f1'; x.fillRect(0, 0, w, h); x.save(); x.translate(w / 2, h / 2); x.rotate(-0.85); x.fillStyle = '#1d2029'; x.fillRect(-300, -30, 600, 22); x.fillStyle = '#d42a2a'; x.fillRect(-300, 4, 600, 30); x.restore(); });
-  finTex.repeat.set(1 / 0.57, 1 / 0.42); finTex.offset.set(0.52 / 0.57, 0);
-  var finMat = new THREE.MeshLambertMaterial({ map: finTex });
-  [-1, 1].forEach(function (s) { var f = fin([[0.05, 0], [-0.3, 0], [-0.52, 0.44], [-0.36, 0.44]], 0.02, [finMat, M.white]); f.position.set(s * 0.33, 0.08, 0); root.add(f); });
-  var stabTex = canvasTex(512, 96, function (x, w, h) { x.fillStyle = '#f3f3f1'; x.fillRect(0, 0, w, h); x.fillStyle = '#d42a2a'; x.fillRect(0, 0, 40, h); x.fillRect(w - 40, 0, 40, h); x.fillStyle = '#1d2029'; x.font = 'italic 900 44px Arial Black, Arial'; x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillText('SKY SKIPPER', w / 2, h / 2 + 2); });
-  var stab = box(1.15, 0.025, 0.2, [M.white, M.white, new THREE.MeshLambertMaterial({ map: stabTex }), M.white, M.white, M.white], 0, 0.53, -0.42); stab.rotation.y = Math.PI; root.add(stab);
-  A.elev = hinge(0, 0.53, -0.52, box(1.0, 0.02, 0.07, M.white, 0, 0, -0.035)); root.add(A.elev);
-  leds(root, 0.33, 0.1, 0.55); A.fpv = new V3(0, 0.3, 0.25); return { root: root, A: A };
+function buildSeaplane() {   // Sky Skipper twin hull
+  var root = new THREE.Group(), A = { props: [] }, wh = gloss(0xf3f3f1, 80), H = K3.loft([[-0.56, 0.035, 0.05, 0.05, 0.03, 4], [-0.45, 0.03, 0.068, 0.062, 0.06, 4], [-0.06, 0.01, 0.078, 0.082, 0.092, 4], [-0.045, 0.0, 0.08, 0.092, 0.115, 4], [0.3, 0.0, 0.08, 0.09, 0.115, 3.6], [0.5, 0.0, 0.065, 0.07, 0.085, 2.8], [0.6, 0.0, 0.035, 0.04, 0.045, 2.3], [0.635, 0.0, 0.01, 0.012, 0.012, 2]], 24);
+  [-1, 1].forEach(function (s) { root.add(mesh(H, wh, s * 0.33, 0, 0)); [-1, 1].forEach(function (q) { var p = decal(0.98, 0.115, 980, 115, function (c, w, h) { if (q < 0) { c.translate(w, 0); c.scale(-1, 1); } c.fillStyle = '#1d2029'; c.beginPath(); c.moveTo(w - 10, 26); c.lineTo(300, 26); c.lineTo(110, 2); c.lineTo(50, 2); c.lineTo(270, 44); c.lineTo(w - 10, 44); c.fill(); c.fillStyle = '#d42a2a'; c.beginPath(); c.moveTo(w - 10, 56); c.lineTo(270, 56); c.lineTo(70, 16); c.lineTo(60, 30); c.lineTo(255, 74); c.lineTo(w - 10, 74); c.fill(); }); p.position.set(s * 0.33 + q * 0.0815, 0.005, 0.0); p.rotation.y = q * Math.PI / 2; root.add(p); }); });
+  root.add(mesh(K3.wing([[0, 0.075, 0.3, -0.18, 0.045], [0.27, 0.06, 0.3, -0.18, 0.04]], 0), wh), mesh(K3.loft([[-0.2, 0.12, 0.05, 0.02, 0.05, 3], [0, 0.12, 0.11, 0.075, 0.06, 3.4], [0.25, 0.12, 0.11, 0.07, 0.06, 3.4], [0.38, 0.12, 0.06, 0.02, 0.05, 3]], 24), wh)); bubble(root, 0.075, 0.05, 0.12, 0, 0.17, 0.13, [0.3]);
+  [-1, 1].forEach(function (s) { root.add(mesh(K3.spin([[0.018, -0.13], [0.045, -0.06], [0.052, 0.03], [0.045, 0.09], [0.03, 0.105]], 22, 'z'), wh, s * 0.13, 0.25, 0.3), box(0.03, 0.09, 0.12, wh, s * 0.13, 0.19, 0.28)); var p = propeller(0.17, 2); p.position.set(s * 0.13, 0.25, 0.42); root.add(p); A.props.push(p); var f = mesh(K3.vfin([[0.06, 0, 0.05, -0.32, 0.03], [0.3, 0, -0.2, -0.45, 0.024], [0.46, 0, -0.34, -0.53, 0.02]]), wh, s * 0.33, 0, 0); root.add(f);
+    [-1, 1].forEach(function (q) { var d = decal(0.34, 0.34, 256, 256, function (c, w, h) { c.save(); c.beginPath(); if (q > 0) { c.moveTo(80, 235); c.lineTo(255, 235); c.lineTo(255, 40); } c.moveTo(0, 0); c.restore(); c.translate(w / 2, h / 2); c.rotate(q * 0.82); c.fillStyle = '#1d2029'; c.fillRect(-78, -22, 156, 15); c.fillStyle = '#d42a2a'; c.fillRect(-78, 2, 156, 22); }); d.position.set(s * 0.33 + q * 0.0135, 0.27, -0.25); d.rotation.y = q * Math.PI / 2; root.add(d); }); });
+  root.add(mesh(K3.wing([[0, 0.49, -0.32, -0.52, 0.026], [0.5, 0.49, -0.32, -0.52, 0.025], [0.575, 0.49, -0.36, -0.5, 0.016]], 0, true), wh)); [-1, 1].forEach(function (s) { root.add(mesh(K3.wing([[0.49, 0.49, -0.318, -0.522, 0.028], [0.5, 0.49, -0.318, -0.522, 0.0275], [0.578, 0.49, -0.358, -0.502, 0.018]], s, true), M.red)); }); var tx = decal(0.8, 0.13, 800, 130, function (c, w, h) { txt(c, 'SKY SKIPPER', w, h, 'italic 900 92px Arial', '#1d2029'); }); tx.rotation.set(-Math.PI / 2, 0, Math.PI); tx.position.set(0, 0.507, -0.41); root.add(tx);
+  A.elev = hinge(0, 0.49, -0.52, box(1.0, 0.012, 0.07, wh, 0, 0, -0.035)); root.add(A.elev); leds(root, 0.33, 0.1, 0.5); A.fpv = new V3(0, 0.3, 0.25); return { root: root, A: A };
 }
 
-function buildWarbird() {
-  var root = new THREE.Group(), A = { props: [] };
-  root.add(tube(0.075, 0.03, 0.95, M.silver, 0, 0, 0.02, 0.9, 1.15), tube(0.07, 0.075, 0.14, M.olive, 0, 0.004, 0.56, 0.9, 1.15));
-  var sp = new THREE.ConeGeometry(0.05, 0.12, 14); sp.rotateX(Math.PI / 2); root.add(mesh(sp, M.red, 0, 0, 0.69));
-  var p = propeller(0.21, 4); p.position.set(0, 0, 0.65); root.add(p); A.props.push(p);
-  var can = new THREE.SphereGeometry(0.06, 14, 8, 0, Math.PI * 2, 0, Math.PI / 2); can.scale(0.85, 1.0, 2.4); root.add(mesh(can, M.glass, 0, 0.07, 0.12));
-  root.add(box(0.07, 0.05, 0.24, M.silver, 0, -0.085, -0.02));
-  root.add(panel([[-0.66, 0.07], [0, 0.17], [0.66, 0.07], [0.66, -0.07], [0, -0.12], [-0.66, -0.07]], 0.024, M.silver).translateY(-0.045));
-  [-1, 1].forEach(function (s) { root.add(box(0.05, 0.026, 0.15, M.red, s * 0.64, -0.045, 0), box(0.06, 0.027, 0.24, M.yellow, s * 0.3, -0.044, 0.02), box(0.012, 0.13, 0.012, M.dgrey, s * 0.15, -0.115, 0.1), wheel(0.05, s * 0.155, -0.15, 0.11)); });
-  root.add(wheel(0.022, 0, -0.06, -0.44));
-  A.ailL = hinge(0.42, -0.045, -0.085, box(0.32, 0.018, 0.05, M.silver, 0, 0, -0.025)); A.ailR = hinge(-0.42, -0.045, -0.085, box(0.32, 0.018, 0.05, M.silver, 0, 0, -0.025)); root.add(A.ailL, A.ailR);
-  root.add(panel([[-0.22, -0.4], [0, -0.36], [0.22, -0.4], [0.22, -0.46], [-0.22, -0.46]], 0.016, M.red).translateY(0.02));
-  A.elev = hinge(0, 0.02, -0.46, box(0.42, 0.014, 0.05, M.red, 0, 0, -0.025)); root.add(A.elev);
-  root.add(fin([[-0.3, 0.02], [-0.47, 0.02], [-0.48, 0.21], [-0.42, 0.21]], 0.014, M.red));
-  A.rud = hinge(0, 0.02, -0.47, box(0.012, 0.18, 0.05, M.red, 0, 0.09, -0.025)); root.add(A.rud);
-  [-1, 1].forEach(function (s) { pod(root, s * 0.36, -0.085, 0.05); });
-  leds(root, 0.66, -0.04, 0); A.fpv = new V3(0, 0.14, 0.1); return { root: root, A: A };
+function buildWarbird() {   // P-51 style Red Tail
+  var root = new THREE.Group(), A = { props: [] }, al = gloss(0xc9cdd3, 115), red = gloss(0xc8221f, 70), ol = M.olive;
+  root.add(mesh(K3.loft([[-0.49, 0.03, 0.008, 0.02, 0.02, 2.4], [-0.35, 0.02, 0.028, 0.035, 0.035, 2.4], [-0.1, 0.0, 0.055, 0.062, 0.07, 2.5], [0.12, 0, 0.066, 0.075, 0.082, 2.7], [0.35, 0, 0.062, 0.075, 0.078, 2.8], [0.55, 0, 0.055, 0.068, 0.07, 2.6], [0.635, 0, 0.048, 0.052, 0.056, 2.2]], 28), al));
+  root.add(mesh(K3.loft([[0.12, 0.067, 0.045, 0.011, 0.01, 2.6], [0.4, 0.068, 0.04, 0.009, 0.01, 2.6], [0.6, 0.058, 0.03, 0.007, 0.01, 2.4]], 16), ol), mesh(K3.spin([[0.049, -0.02], [0.054, -0.02], [0.056, 0], [0.05, 0.02]], 26, 'z'), red, 0, 0, 0.62), mesh(K3.spin([[0.05, 0], [0.046, 0.04], [0.03, 0.09], [0.008, 0.125], [0, 0.128]], 24, 'z'), red, 0, 0, 0.645));
+  var p = propeller(0.21, 4); p.position.set(0, 0, 0.672); root.add(p); A.props.push(p); bubble(root, 0.045, 0.062, 0.2, 0, 0.06, 0.1, [0.42]);
+  root.add(mesh(K3.loft([[-0.2, -0.06, 0.02, 0.02, 0.02, 3], [-0.08, -0.07, 0.036, 0.03, 0.045, 3], [0.08, -0.075, 0.036, 0.03, 0.045, 4]], 20), al), box(0.055, 0.045, 0.004, M.black, 0, -0.09, 0.0815)); for (var e = 0; e < 6; e++) [-1, 1].forEach(function (s) { root.add(mesh(new THREE.CylinderGeometry(0.0075, 0.0075, 0.028, 8).rotateX(1.2), M.dgrey, s * 0.064, 0.025, 0.36 + e * 0.036)); });
+  root.add(mesh(K3.wing([[0, -0.05, 0.19, -0.13, 0.038], [0.14, -0.05, 0.17, -0.12, 0.036], [0.6, -0.03, 0.085, -0.075, 0.022], [0.66, -0.028, 0.06, -0.06, 0.014], [0.68, -0.028, 0.03, -0.04, 0.005]], 0), al));
+  [-1, 1].forEach(function (s) { root.add(mesh(K3.wing([[0.585, -0.0295, 0.09, -0.078, 0.0245], [0.662, -0.0275, 0.062, -0.062, 0.016], [0.684, -0.0275, 0.031, -0.041, 0.006]], s), red), mesh(K3.wing([[0.27, -0.0435, 0.151, -0.112, 0.0335], [0.33, -0.041, 0.138, -0.104, 0.0315]], s), M.yellow)); [0.36, 0.4, 0.44].forEach(function (x) { root.add(mesh(new THREE.CylinderGeometry(0.004, 0.004, 0.05, 8).rotateX(Math.PI / 2), M.black, s * x, -0.036, 0.135)); }); gear(root, 0.05, s * 0.165, -0.15, 0.11, -0.05); root.add(box(0.006, 0.075, 0.06, al, s * 0.142, -0.098, 0.115)); pod(root, s * 0.36, -0.085, 0.05); var st = decal(0.13, 0.13, 128, 128, function (c) { c.fillStyle = '#1f3f7a'; c.beginPath(); c.arc(64, 64, 44, 0, 7); c.fill(); c.fillRect(2, 48, 124, 32); c.fillStyle = '#fff'; c.fillRect(6, 53, 116, 22); c.fillStyle = '#1f3f7a'; c.beginPath(); c.arc(64, 64, 40, 0, 7); c.fill(); c.fillStyle = '#fff'; c.beginPath(); for (var i = 0; i < 10; i++) { var a = i * 0.6283 - 1.5708, r = i % 2 ? 15 : 38; c.lineTo(64 + Math.cos(a) * r, 64 + Math.sin(a) * r); } c.fill(); }); if (s > 0) { st.rotation.set(-Math.PI / 2, 0, Math.PI); st.position.set(0.47, -0.017, 0.03); root.add(st); } });
+  gear(root, 0.022, 0, -0.06, -0.44); rod(root, M.dgrey, [0, 0, -0.38], [0, -0.05, -0.44], 0.005);
+  A.ailL = hinge(0.42, -0.041, -0.09, box(0.3, 0.01, 0.045, al, 0, 0, -0.018)); A.ailR = hinge(-0.42, -0.041, -0.09, box(0.3, 0.01, 0.045, al, 0, 0, -0.018)); root.add(A.ailL, A.ailR);
+  root.add(mesh(K3.wing([[0, 0.032, -0.34, -0.46, 0.014], [0.2, 0.032, -0.39, -0.46, 0.01], [0.23, 0.032, -0.425, -0.46, 0.005]], 0, true), red)); A.elev = hinge(0, 0.032, -0.46, mesh(K3.wing([[0.01, 0, 0, -0.045, 0.011], [0.2, 0, 0, -0.035, 0.008]], 0, true), red)); root.add(A.elev);
+  root.add(mesh(K3.vfin([[0.03, 0, -0.24, -0.47, 0.014], [0.07, 0, -0.35, -0.47, 0.014], [0.19, 0, -0.42, -0.47, 0.009], [0.21, 0, -0.44, -0.47, 0.005]]), red), mesh(K3.loft([[-0.49, 0.03, 0.0095, 0.0215, 0.0215, 2.4], [-0.35, 0.02, 0.0292, 0.0363, 0.0363, 2.4], [-0.3, 0.016, 0.0345, 0.0415, 0.043, 2.4]], 24), red)); A.rud = hinge(0, 0.02, -0.47, mesh(K3.vfin([[0, 0, 0, -0.05, 0.013], [0.12, 0, 0, -0.05, 0.011], [0.19, 0, 0, -0.03, 0.006]]), red)); root.add(A.rud);
+  leds(root, 0.68, -0.028, 0); A.fpv = new V3(0, 0.14, 0.1); return { root: root, A: A };
 }
 
-function buildJet() {
-  var root = new THREE.Group(), A = { props: [] };
-  root.add(tube(0.08, 0.075, 1.05, M.grey, 0, 0, -0.05, 1.5, 0.75));
-  var ng = new THREE.ConeGeometry(0.08, 0.36, 8); ng.rotateX(Math.PI / 2); ng.scale(1.5, 0.75, 1); root.add(mesh(ng, M.grey, 0, 0, 0.65));
-  var can = new THREE.SphereGeometry(0.06, 14, 8, 0, Math.PI * 2, 0, Math.PI / 2); can.scale(0.9, 1.1, 3.0); root.add(mesh(can, M.glass, 0, 0.05, 0.36));
-  [-1, 1].forEach(function (s) { root.add(box(0.07, 0.09, 0.32, M.dgrey, s * 0.12, -0.005, 0.18)); });
-  root.add(panel([[-0.56, -0.16], [-0.12, 0.24], [0.12, 0.24], [0.56, -0.16], [0.56, -0.29], [-0.56, -0.29]], 0.022, M.grey).translateY(-0.01));
-  [-1, 1].forEach(function (s) { root.add(box(0.03, 0.024, 0.12, M.white, s * 0.46, -0.008, -0.17), box(0.03, 0.024, 0.12, M.white, s * 0.41, -0.008, -0.13)); });
-  A.ailL = hinge(0.36, -0.01, -0.29, box(0.3, 0.016, 0.05, M.grey, 0, 0, 0.025)); A.ailR = hinge(-0.36, -0.01, -0.29, box(0.3, 0.016, 0.05, M.grey, 0, 0, 0.025)); A.ailFlip = true; root.add(A.ailL, A.ailR);
-  A.elev = hinge(0, -0.005, -0.5, panel([[-0.36, 0.02], [-0.1, 0.14], [0.1, 0.14], [0.36, 0.02], [0.36, -0.08], [-0.36, -0.08]], 0.016, M.grey)); root.add(A.elev);
-  var tailTex = canvasTex(256, 256, function (x, w, h) { x.fillStyle = '#6b7179'; x.fillRect(0, 0, w, h); x.fillStyle = '#d42a2a'; x.beginPath(); x.moveTo(40, 30); x.lineTo(150, 30); x.lineTo(120, 120); x.lineTo(210, 120); x.lineTo(90, 240); x.lineTo(115, 150); x.lineTo(30, 150); x.fill(); });
-  tailTex.repeat.set(1 / 0.3, 1 / 0.3); tailTex.offset.set(0.6 / 0.3, 0);
-  var tailMat = new THREE.MeshLambertMaterial({ map: tailTex });
-  [-1, 1].forEach(function (s) { var g = new THREE.Group(); g.position.set(s * 0.11, 0.04, 0); g.rotation.z = -s * 0.38; g.add(fin([[-0.32, 0], [-0.55, 0], [-0.6, 0.27], [-0.47, 0.27]], 0.014, [tailMat, M.grey])); root.add(g); });
-  root.add(tube(0.055, 0.07, 0.12, M.dgrey, 0, 0, -0.63));
-  A.glow = new THREE.Mesh(new THREE.CircleGeometry(0.05, 16), new THREE.MeshBasicMaterial({ color: 0xff8a2a, transparent: true, opacity: 0 })); A.glow.position.set(0, 0, -0.692); A.glow.rotation.y = Math.PI; root.add(A.glow);
-  root.add(box(0.012, 0.11, 0.012, M.dgrey, 0, -0.1, 0.48), wheel(0.035, 0, -0.145, 0.48));
-  [-1, 1].forEach(function (s) { root.add(box(0.012, 0.1, 0.012, M.dgrey, s * 0.15, -0.09, -0.12), wheel(0.04, s * 0.15, -0.14, -0.12)); });
+function buildJet() {   // twin-tail stealth fighter
+  var root = new THREE.Group(), A = { props: [] }, gr = gloss(0x737a83, 45), dk = gloss(0x565c64, 40);
+  root.add(mesh(K3.loft([[-0.6, 0, 0.105, 0.045, 0.045, 5], [-0.4, 0, 0.135, 0.058, 0.055, 4.5], [0.05, 0, 0.14, 0.065, 0.06, 4], [0.22, 0, 0.125, 0.065, 0.06, 3.4], [0.4, 0, 0.075, 0.062, 0.052, 2.5], [0.6, -0.002, 0.05, 0.043, 0.038, 2.2], [0.75, -0.006, 0.024, 0.02, 0.02, 2.1], [0.83, -0.009, 0.004, 0.004, 0.004, 2]], 30), gr));
+  bubble(root, 0.045, 0.06, 0.2, 0, 0.045, 0.4, []); [-1, 1].forEach(function (s) { root.add(mesh(K3.loft([[0.02, -0.004, 0.02, 0.05, 0.05, 6], [0.27, -0.004, 0.032, 0.05, 0.05, 6], [0.31, -0.012, 0.032, 0.04, 0.042, 6]], 16), gr, s * 0.118, 0, 0), box(0.05, 0.07, 0.004, M.black, s * 0.118, -0.012, 0.312)); });
+  root.add(mesh(K3.wing([[0.1, -0.005, 0.27, -0.3, 0.03], [0.5, -0.008, -0.1, -0.29, 0.016], [0.56, -0.008, -0.16, -0.27, 0.008]], 0, true), gr)); [-1, 1].forEach(function (s) { root.add(mesh(K3.wing([[0.12, -0.002, 0.255, 0.225, 0.012], [0.5, -0.006, -0.095, -0.115, 0.01]], s, true), dk), box(0.03, 0.02, 0.1, M.white, s * 0.45, -0.008, -0.19), box(0.03, 0.022, 0.1, M.white, s * 0.4, -0.008, -0.15), box(0.004, 0.002, 0.28, dk, s * 0.24, 0.008, -0.12)); rail(root, M.white, s * 0.3, -0.05, -0.05, 0.2, 0.011); root.add(box(0.008, 0.03, 0.06, gr, s * 0.3, -0.03, -0.06)); });
+  A.ailL = hinge(0.36, -0.008, -0.285, box(0.3, 0.01, 0.045, dk, 0, 0, 0.0)); A.ailR = hinge(-0.36, -0.008, -0.285, box(0.3, 0.01, 0.045, dk, 0, 0, 0.0)); A.ailFlip = true; root.add(A.ailL, A.ailR);
+  A.elev = hinge(0, -0.005, -0.5, mesh(K3.wing([[0.1, 0, 0.13, -0.08, 0.014], [0.33, 0, -0.02, -0.11, 0.009], [0.36, 0, -0.06, -0.12, 0.004]], 0, true), gr)); root.add(A.elev);
+  [-1, 1].forEach(function (s) { var g = new THREE.Group(); g.position.set(s * 0.115, 0.035, 0); g.rotation.z = -s * 0.42; g.add(mesh(K3.vfin([[0, 0, -0.28, -0.54, 0.016], [0.24, 0, -0.45, -0.6, 0.01], [0.27, 0, -0.49, -0.6, 0.005]]), gr)); [-1, 1].forEach(function (q) { var b = decal(0.13, 0.2, 130, 200, function (c) { c.fillStyle = '#d42a2a'; c.beginPath(); c.moveTo(70, 6); c.lineTo(118, 6); c.lineTo(84, 78); c.lineTo(122, 78); c.lineTo(26, 194); c.lineTo(56, 104); c.lineTo(14, 104); c.fill(); }); b.position.set(q * 0.0085, 0.125, -0.475); b.rotation.y = q * Math.PI / 2; g.add(b); }); root.add(g);
+    root.add(mesh(K3.spin([[0.034, -0.1], [0.044, -0.04], [0.048, 0.02]], 22, 'z'), M.dgrey, s * 0.052, 0, -0.61), mesh(new THREE.CircleGeometry(0.036, 20).rotateY(Math.PI), M.black, s * 0.052, 0, -0.68)); for (var i = 0; i < 10; i++) { var pt = new THREE.BoxGeometry(0.004, 0.002, 0.07); pt.translate(0, 0.043, -0.665); pt.rotateZ(i * 0.6283); root.add(mesh(pt, M.silver, s * 0.052, 0, 0)); } });
+  A.glow = new THREE.Mesh(K3.merge([new THREE.CircleGeometry(0.034, 18).translate(0.052, 0, 0), new THREE.CircleGeometry(0.034, 18).translate(-0.052, 0, 0)]), new THREE.MeshBasicMaterial({ color: 0xff8a2a, transparent: true, opacity: 0 })); A.glow.position.set(0, 0, -0.7); A.glow.rotation.y = Math.PI; root.add(A.glow);
+  gear(root, 0.035, 0, -0.145, 0.48, -0.03); [-1, 1].forEach(function (s) { gear(root, 0.04, s * 0.15, -0.14, -0.12, -0.03); root.add(box(0.004, 0.06, 0.09, gr, s * 0.1, -0.085, -0.12)); }); sideDecal(root, 0.16, 0.035, 320, 70, function (c, w, h) { txt(c, 'NIGHT HAWK', w, h, 'bold 46px Arial', '#e9ebee'); }, 0.152, 0.01, 0.16);
   leds(root, 0.56, -0.005, -0.2); A.fpv = new V3(0, 0.12, 0.42); return { root: root, A: A };
 }
 
 function buildA10() {
-  var root = new THREE.Group(), A = { props: [] };
-  root.add(tube(0.065, 0.045, 1.0, M.a10, 0, 0, 0, 1, 1.15));
-  var ng = new THREE.ConeGeometry(0.065, 0.18, 14); ng.rotateX(Math.PI / 2); ng.scale(1, 1.15, 1); root.add(mesh(ng, M.a10, 0, 0, 0.59));
-  root.add(tube(0.012, 0.012, 0.14, M.dgrey, 0, -0.03, 0.7));
-  var can = new THREE.SphereGeometry(0.05, 14, 8, 0, Math.PI * 2, 0, Math.PI / 2); can.scale(0.9, 1.1, 1.8); root.add(mesh(can, M.glass, 0, 0.06, 0.36));
-  root.add(panel([[-0.78, 0.1], [0.78, 0.1], [0.78, -0.06], [-0.78, -0.06]], 0.026, M.a10).translateY(-0.05).translateZ(0.06));
-  [-1, 1].forEach(function (s) {
-    root.add(tube(0.065, 0.06, 0.26, M.a10, s * 0.13, 0.1, -0.28), box(0.02, 0.06, 0.12, M.a10, s * 0.09, 0.06, -0.28));
-    root.add(mesh(new THREE.CircleGeometry(0.05, 14), M.black, s * 0.13, 0.1, -0.149));
-    root.add(wheel(0.04, s * 0.2, -0.17, 0.12), box(0.012, 0.08, 0.012, M.dgrey, s * 0.2, -0.11, 0.12));
-    pod(root, s * 0.42, -0.1, 0.08); pod(root, s * 0.55, -0.1, 0.08);
-  });
-  root.add(wheel(0.035, 0, -0.16, 0.42), box(0.012, 0.09, 0.012, M.dgrey, 0, -0.11, 0.42));
-  A.ailL = hinge(0.55, -0.05, -0.0, box(0.4, 0.018, 0.05, M.a10, 0, 0, -0.025)); A.ailR = hinge(-0.55, -0.05, -0.0, box(0.4, 0.018, 0.05, M.a10, 0, 0, -0.025)); root.add(A.ailL, A.ailR);
-  root.add(panel([[-0.32, -0.45], [0.32, -0.45], [0.32, -0.55], [-0.32, -0.55]], 0.016, M.a10).translateY(0.02));
-  A.elev = hinge(0, 0.02, -0.55, box(0.6, 0.014, 0.05, M.a10, 0, 0, -0.025)); root.add(A.elev);
-  [-1, 1].forEach(function (s) { var f = fin([[-0.43, -0.08], [-0.58, -0.08], [-0.6, 0.14], [-0.47, 0.14]], 0.014, M.a10); f.position.x = s * 0.32; f.position.y = 0.02; root.add(f); });
-  leds(root, 0.78, -0.04, 0.05); A.fpv = new V3(0, 0.13, 0.38); return { root: root, A: A };
+  var root = new THREE.Group(), A = { props: [] }, g1 = gloss(0x838a91, 35), dk = gloss(0x666d74, 30);
+  root.add(mesh(K3.loft([[-0.58, 0.02, 0.018, 0.02, 0.025, 2.4], [-0.35, 0.01, 0.045, 0.05, 0.05, 2.6], [0.0, 0, 0.062, 0.068, 0.07, 3], [0.35, 0, 0.06, 0.066, 0.07, 3], [0.52, -0.005, 0.05, 0.05, 0.055, 2.5], [0.64, -0.015, 0.028, 0.026, 0.03, 2.2], [0.68, -0.02, 0.01, 0.01, 0.01, 2]], 26), g1)); bubble(root, 0.045, 0.06, 0.13, 0, 0.055, 0.37, [0.4]);
+  for (var b = 0; b < 7; b++) root.add(mesh(new THREE.CylinderGeometry(0.0035, 0.0035, 0.12, 8).rotateX(Math.PI / 2), M.dgrey, Math.cos(b * 0.8976) * 0.011, -0.032 + Math.sin(b * 0.8976) * 0.011, 0.71)); root.add(mesh(new THREE.CylinderGeometry(0.0165, 0.0165, 0.012, 16).rotateX(Math.PI / 2), M.dgrey, 0, -0.032, 0.74));
+  root.add(mesh(K3.wing([[0, -0.05, 0.165, 0.0, 0.034], [0.3, -0.05, 0.165, 0.0, 0.034], [0.74, -0.03, 0.145, 0.015, 0.024], [0.78, -0.036, 0.12, 0.03, 0.016], [0.79, -0.052, 0.1, 0.04, 0.006]], 0), g1));
+  [-1, 1].forEach(function (s) { var c = cowl(0.068, 0.27, g1); c.position.set(s * 0.13, 0.105, -0.28); root.add(c, mesh(K3.wing([[0.03, 0.05, -0.2, -0.36, 0.02], [0.1, 0.08, -0.2, -0.36, 0.02]], s, true), g1)); root.add(mesh(K3.loft([[-0.02, -0.075, 0.01, 0.02, 0.02, 2.4], [0.08, -0.075, 0.03, 0.035, 0.035, 2.4], [0.18, -0.075, 0.028, 0.03, 0.035, 2.4], [0.24, -0.075, 0.008, 0.01, 0.01, 2]], 16), g1, s * 0.2, 0, 0)); gear(root, 0.04, s * 0.2, -0.17, 0.12, -0.08); [0.3, 0.42, 0.55].forEach(function (x, i) { root.add(box(0.01, 0.03, 0.07, dk, s * x, -0.075, 0.09)); rail(root, i === 1 ? M.olive : M.white, s * x, -0.105, 0.08, 0.17, 0.016); });
+    root.add(mesh(K3.vfin([[-0.08, 0, -0.42, -0.58, 0.014], [0.0, 0, -0.42, -0.58, 0.016], [0.14, 0, -0.46, -0.59, 0.012], [0.16, 0, -0.5, -0.59, 0.006]]), g1, s * 0.325, 0.02, 0)); });
+  gear(root, 0.035, 0.012, -0.16, 0.42, -0.05); sideDecal(root, 0.14, 0.06, 280, 120, function (c, w, h, s) { if (s < 0) { c.translate(w, 0); c.scale(-1, 1); } c.fillStyle = '#b32020'; c.beginPath(); c.moveTo(0, 52); c.quadraticCurveTo(140, 60, 270, 30); c.quadraticCurveTo(140, 116, 0, 74); c.fill(); c.fillStyle = '#fff'; for (var i = 0; i < 9; i++) { c.beginPath(); c.moveTo(18 + i * 24, 58 - i * i * 0.18); c.lineTo(40 + i * 24, 58 - i * i * 0.2); c.lineTo(29 + i * 24, 76 - i * 1.4); c.fill(); } c.beginPath(); c.arc(60, 22, 13, 0, 7); c.fill(); c.fillStyle = '#111'; c.beginPath(); c.arc(57, 22, 6, 0, 7); c.fill(); }, 0.0545, -0.015, 0.53);
+  A.ailL = hinge(0.55, -0.042, 0.005, box(0.36, 0.01, 0.05, dk, 0, 0, -0.022)); A.ailR = hinge(-0.55, -0.042, 0.005, box(0.36, 0.01, 0.05, dk, 0, 0, -0.022)); root.add(A.ailL, A.ailR); root.add(mesh(K3.wing([[0, 0.02, -0.44, -0.55, 0.016], [0.325, 0.02, -0.44, -0.55, 0.014]], 0, true), g1)); A.elev = hinge(0, 0.02, -0.55, box(0.6, 0.01, 0.05, dk, 0, 0, -0.022)); root.add(A.elev);
+  leds(root, 0.79, -0.04, 0.07); A.fpv = new V3(0, 0.13, 0.38); return { root: root, A: A };
 }
 
 function buildB2() {
-  var root = new THREE.Group(), A = { props: [] };
-  var half = [[0, 0.32], [1.0, -0.18], [0.96, -0.24], [0.62, -0.07], [0.36, -0.24], [0.13, -0.11], [0, -0.18]];
-  var pts = half.slice(); for (var i = half.length - 2; i > 0; i--) pts.push([-half[i][0], half[i][1]]);
-  root.add(panel(pts, 0.035, M.b2));
-  var bod = new THREE.SphereGeometry(1, 20, 12); bod.scale(0.2, 0.07, 0.34); root.add(mesh(bod, M.b2, 0, 0.02, 0.05));
-  [-1, 1].forEach(function (s) { var e = new THREE.SphereGeometry(1, 14, 10); e.scale(0.08, 0.04, 0.2); root.add(mesh(e, M.b2, s * 0.23, 0.03, -0.02)); });
-  root.add(box(0.12, 0.02, 0.04, M.glass, 0, 0.075, 0.23));
-  A.elev = hinge(0, 0, -0.08, new THREE.Group());
-  [-1, 1].forEach(function (s) { root.add(wheel(0.035, s * 0.18, -0.12, 0.02), box(0.012, 0.09, 0.012, M.dgrey, s * 0.18, -0.06, 0.02)); });
-  root.add(wheel(0.03, 0, -0.12, 0.22), box(0.012, 0.09, 0.012, M.dgrey, 0, -0.06, 0.22));
-  leds(root, 0.98, 0.0, -0.19); A.fpv = new V3(0, 0.1, 0.25); return { root: root, A: A };
+  var root = new THREE.Group(), A = { props: [] }, sk = gloss(0x454b53, 30), dk = gloss(0x33383f, 25);
+  root.add(mesh(K3.wing([[0, 0, 0.32, -0.17, 0.09], [0.13, 0, 0.255, -0.11, 0.075], [0.36, 0, 0.14, -0.24, 0.05], [0.62, 0, 0.01, -0.07, 0.028], [0.96, 0, -0.16, -0.24, 0.014], [1.0, 0, -0.18, -0.225, 0.004]], 0, false), sk), mesh(K3.loft([[-0.16, 0.0, 0.05, 0.005, 0.01, 2], [0.0, 0.01, 0.15, 0.06, 0.03, 2.2], [0.14, 0.012, 0.14, 0.07, 0.035, 2.2], [0.25, 0.005, 0.08, 0.045, 0.025, 2.1], [0.32, 0.0, 0.01, 0.006, 0.006, 2]], 28), sk));
+  [-1, 1].forEach(function (s) { root.add(mesh(K3.loft([[-0.14, 0.01, 0.07, 0.004, 0.01, 3], [0.0, 0.02, 0.075, 0.035, 0.02, 3], [0.1, 0.02, 0.06, 0.036, 0.02, 3.4], [0.125, 0.02, 0.05, 0.028, 0.02, 3.4]], 20), sk, s * 0.23, 0, 0), box(0.09, 0.016, 0.004, M.black, s * 0.23, 0.036, 0.1265), box(0.1, 0.003, 0.05, M.black, s * 0.23, 0.023, -0.115)); [[0.055, 0.075, 0.222, 0.3], [0.02, 0.078, 0.243, 0.1]].forEach(function (q) { var w = box(0.032, 0.003, 0.028, M.glass, s * q[0], q[1] - 0.008, q[2] - 0.01); w.rotation.set(0.75, s * q[3], 0); root.add(w); }); for (var i = 0; i < 3; i++) root.add(box(0.16, 0.007, 0.03, dk, s * (0.47 + i * 0.17), 0.001, [-0.165, -0.105, -0.165][i])); gear(root, 0.035, s * 0.18, -0.12, 0.02, -0.02); });
+  A.elev = hinge(0, 0, -0.08, new THREE.Group()); gear(root, 0.03, 0.008, -0.12, 0.22, -0.02); leds(root, 0.98, 0.0, -0.19); A.fpv = new V3(0, 0.1, 0.25); return { root: root, A: A };
 }
 
-function buildHeli() {
-  var root = new THREE.Group(), A = { props: [], rotor: null, tail: null };
-  root.add(tube(0.075, 0.05, 0.75, M.army, 0, 0, 0.05, 0.85, 1.35));
-  var ng = new THREE.SphereGeometry(1, 14, 10); ng.scale(0.065, 0.085, 0.14); root.add(mesh(ng, M.army, 0, 0, 0.42));
-  root.add(tube(0.035, 0.02, 0.6, M.army, 0, 0.03, -0.6));
-  root.add(fin([[-0.82, 0.02], [-0.93, 0.02], [-0.96, 0.2], [-0.88, 0.2]], 0.012, M.army));
-  root.add(panel([[-0.12, -0.78], [0.12, -0.78], [0.12, -0.84], [-0.12, -0.84]], 0.01, M.army).translateY(0.04));
-  var c1 = new THREE.SphereGeometry(0.05, 12, 8, 0, Math.PI * 2, 0, Math.PI / 2); c1.scale(0.9, 1.2, 1.4);
-  root.add(mesh(c1, M.glass, 0, 0.07, 0.32), mesh(c1, M.glass, 0, 0.09, 0.18));
-  root.add(box(0.12, 0.06, 0.18, M.army, 0, 0.13, 0.0), tube(0.012, 0.012, 0.12, M.dgrey, 0, -0.12, 0.42), box(0.03, 0.04, 0.03, M.dgrey, 0, -0.1, 0.38));
-  [-1, 1].forEach(function (s) {
-    root.add(box(0.2, 0.015, 0.08, M.army, s * 0.16, -0.02, 0.05));
-    pod(root, s * 0.22, -0.06, 0.05); pod(root, s * 0.15, -0.06, 0.05);
-    root.add(box(0.015, 0.015, 0.55, M.dgrey, s * 0.12, -0.2, 0.05), box(0.012, 0.1, 0.012, M.dgrey, s * 0.1, -0.15, 0.2), box(0.012, 0.1, 0.012, M.dgrey, s * 0.1, -0.15, -0.1));
-  });
-  root.add(tube(0.012, 0.012, 0.08, M.dgrey, 0, 0.18, 0).rotateX(Math.PI / 2));
-  var r = propeller(0.8, 4, 0.06); var hold = new THREE.Group(); hold.rotation.x = -Math.PI / 2; hold.position.set(0, 0.22, 0); hold.add(r); root.add(hold);
-  A.props.push(r); A.rotor = r;
-  var tr = propeller(0.13, 4); var th = new THREE.Group(); th.rotation.y = Math.PI / 2; th.position.set(0.03, 0.12, -0.9); th.add(tr); root.add(th); A.props.push(tr);
+function rotorHead(root, x, y, z, r) { root.add(mesh(new THREE.CylinderGeometry(r * 0.35, r * 0.45, r * 3, 14), M.dgrey, x, y - r, z), mesh(new THREE.CylinderGeometry(r, r, r * 0.6, 16), M.silver, x, y, z), mesh(new THREE.CylinderGeometry(r * 1.3, r * 1.3, r * 0.2, 18), M.dgrey, x, y - r * 1.3, z)); for (var i = 0; i < 3; i++) rod(root, M.silver, [x + Math.cos(i * 2.1) * r * 1.2, y - r * 1.3, z + Math.sin(i * 2.1) * r * 1.2], [x + Math.cos(i * 2.1) * r * 0.9, y, z + Math.sin(i * 2.1) * r * 0.9], r * 0.1); }
+function buildHeli() {   // Apache-style gunship
+  var root = new THREE.Group(), A = { props: [], rotor: null, tail: null }, ar = gloss(0x4c5437, 25), dk = M.dgrey;
+  root.add(mesh(K3.loft([[-0.92, 0.055, 0.014, 0.02, 0.02, 2.4], [-0.45, 0.035, 0.026, 0.035, 0.035, 3], [-0.28, 0.02, 0.05, 0.075, 0.075, 4], [-0.05, 0.01, 0.062, 0.1, 0.09, 4.5], [0.14, 0.0, 0.056, 0.085, 0.085, 4.5], [0.34, -0.02, 0.05, 0.06, 0.065, 4], [0.48, -0.03, 0.036, 0.036, 0.045, 3], [0.54, -0.035, 0.018, 0.018, 0.02, 2.4]], 24), ar));
+  root.add(mesh(K3.loft([[0.04, 0.07, 0.046, 0.075, 0.02, 6], [0.2, 0.06, 0.046, 0.075, 0.02, 6], [0.25, 0.05, 0.045, 0.045, 0.02, 6], [0.36, 0.035, 0.042, 0.045, 0.02, 6], [0.45, 0.01, 0.034, 0.015, 0.02, 5]], 20), M.glass)); [0.05, 0.13, 0.2, 0.3].forEach(function (z, i) { [-1, 1].forEach(function (s) { root.add(box(0.005, i > 2 ? 0.05 : 0.075, 0.006, ar, s * 0.0465, i > 2 ? 0.055 : 0.1, z)); }); });
+  [-1, 1].forEach(function (s) { root.add(mesh(K3.loft([[-0.3, 0.09, 0.02, 0.02, 0.02, 3], [-0.18, 0.095, 0.038, 0.04, 0.04, 3.4], [0.02, 0.095, 0.036, 0.038, 0.04, 3.4], [0.06, 0.095, 0.026, 0.03, 0.03, 3]], 18), ar, s * 0.09, 0, 0), mesh(new THREE.CircleGeometry(0.024, 16), M.black, s * 0.09, 0.095, 0.0615), mesh(new THREE.CylinderGeometry(0.024, 0.02, 0.05, 14).rotateX(Math.PI / 2), M.black, s * 0.09, 0.09, -0.31), mesh(K3.wing([[0.05, -0.02, 0.09, 0.0, 0.018], [0.27, -0.025, 0.085, 0.005, 0.014]], s, true), ar));
+    var rp = new THREE.CylinderGeometry(0.028, 0.028, 0.15, 18); rp.rotateX(Math.PI / 2); root.add(mesh(rp, dk, s * 0.225, -0.065, 0.05), mesh(new THREE.CircleGeometry(0.0275, 18), M.black, s * 0.225, -0.065, 0.1255)); for (var i = 0; i < 7; i++) root.add(mesh(new THREE.CircleGeometry(0.006, 8), M.silver, s * 0.225 + (i ? Math.cos(i * 1.047) * 0.017 : 0), -0.065 + (i ? Math.sin(i * 1.047) * 0.017 : 0), 0.1262)); [-0.014, 0.014].forEach(function (d) { rail(root, M.black, s * 0.14 + d, -0.058, 0.05, 0.14, 0.009); rail(root, M.black, s * 0.14 + d, -0.082, 0.05, 0.14, 0.009); }); root.add(box(0.008, 0.03, 0.05, dk, s * 0.225, -0.035, 0.05), box(0.008, 0.03, 0.05, dk, s * 0.14, -0.035, 0.05)); rod(root, ar, [s * 0.05, -0.06, 0.12], [s * 0.115, -0.16, 0.2], 0.008); gear(root, 0.042, s * 0.125, -0.163, 0.2); });
+  root.add(mesh(new THREE.SphereGeometry(0.026, 14, 10), dk, 0, -0.035, 0.555), box(0.02, 0.014, 0.004, M.glass, 0, -0.033, 0.581), mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.04, 14), dk, 0, -0.095, 0.36)); rod(root, dk, [0, -0.112, 0.34], [0, -0.12, 0.54], 0.007); gear(root, 0.026, 0.004, -0.178, -0.72); rod(root, dk, [0, 0.03, -0.6], [0, -0.17, -0.72], 0.006);
+  root.add(mesh(K3.vfin([[0.03, 0, -0.76, -0.92, 0.02], [0.2, 0, -0.88, -0.97, 0.014]]), ar), mesh(K3.wing([[0, 0.05, -0.83, -0.91, 0.012], [0.15, 0.05, -0.84, -0.9, 0.008]], 0, true), ar)); rotorHead(root, 0, 0.215, 0, 0.024);
+  var r = propeller(0.8, 4, 0.05); var hold = new THREE.Group(); hold.rotation.x = -Math.PI / 2; hold.position.set(0, 0.22, 0); hold.add(r); root.add(hold); A.props.push(r); A.rotor = r; var tr = propeller(0.13, 4, 0.025); var th = new THREE.Group(); th.rotation.y = Math.PI / 2; th.position.set(0.03, 0.16, -0.91); th.add(tr); root.add(th); A.props.push(tr);
   A.fpv = new V3(0, 0.12, 0.35); return { root: root, A: A };
 }
 
 function buildOsprey() {
-  var root = new THREE.Group(), A = { props: [], nac: [] };
-  root.add(tube(0.1, 0.07, 1.1, M.grey, 0, 0, 0, 1, 1.05));
-  var ng = new THREE.SphereGeometry(1, 14, 10); ng.scale(0.1, 0.1, 0.18); root.add(mesh(ng, M.grey, 0, -0.01, 0.55));
-  root.add(box(0.14, 0.04, 0.08, M.glass, 0, 0.06, 0.6));
-  root.add(panel([[-0.64, 0.12], [0.64, 0.12], [0.64, -0.06], [-0.64, -0.06]], 0.025, M.grey).translateY(0.12).translateZ(0.05));
-  [-1, 1].forEach(function (s) {
-    var pv = new THREE.Group(); pv.position.set(s * 0.64, 0.14, 0.08);
-    pv.add(tube(0.055, 0.05, 0.28, M.grey, 0, 0, 0));
-    var p = propeller(0.42, 3, 0.05); p.position.z = 0.17; pv.add(p); A.props.push(p);
-    root.add(pv); A.nac.push(pv);
-    root.add(wheel(0.04, s * 0.14, -0.15, -0.05), box(0.05, 0.05, 0.18, M.grey, s * 0.12, -0.08, -0.05));
-  });
-  root.add(wheel(0.03, 0, -0.15, 0.4), box(0.012, 0.08, 0.012, M.dgrey, 0, -0.1, 0.4));
-  root.add(panel([[-0.3, -0.5], [0.3, -0.5], [0.3, -0.6], [-0.3, -0.6]], 0.016, M.grey).translateY(0.08));
-  A.elev = hinge(0, 0.08, -0.6, box(0.55, 0.014, 0.05, M.grey, 0, 0, -0.025)); root.add(A.elev);
-  [-1, 1].forEach(function (s) { var f = fin([[-0.48, 0], [-0.62, 0], [-0.64, 0.2], [-0.52, 0.2]], 0.014, M.grey); f.position.set(s * 0.3, 0.0, 0); root.add(f); });
-  A.ailL = hinge(0.4, 0.12, -0.01, box(0.3, 0.016, 0.05, M.grey, 0, 0, -0.025)); A.ailR = hinge(-0.4, 0.12, -0.01, box(0.3, 0.016, 0.05, M.grey, 0, 0, -0.025)); root.add(A.ailL, A.ailR);
-  pod(root, 0.15, -0.1, 0.25); pod(root, -0.15, -0.1, 0.25);
-  leds(root, 0.64, 0.12, -0.05); A.fpv = new V3(0, 0.12, 0.6); return { root: root, A: A };
+  var root = new THREE.Group(), A = { props: [], nac: [] }, gr = gloss(0x747b84, 35), dk = gloss(0x575d65, 30);
+  root.add(mesh(K3.loft([[-0.6, 0.06, 0.03, 0.02, 0.02, 3], [-0.42, 0.035, 0.075, 0.05, 0.06, 4], [-0.25, 0.0, 0.1, 0.09, 0.095, 4.5], [0.3, 0, 0.1, 0.09, 0.1, 4.5], [0.5, -0.01, 0.09, 0.075, 0.085, 3.4], [0.64, -0.025, 0.055, 0.045, 0.05, 2.6], [0.71, -0.035, 0.015, 0.014, 0.014, 2]], 28), gr)); [-1, 1].forEach(function (s) { var w = box(0.055, 0.045, 0.004, M.glass, s * 0.032, 0.048, 0.585); w.rotation.set(-0.95, s * 0.25, 0); root.add(w, box(0.003, 0.045, 0.06, M.glass, s * 0.088, 0.032, 0.5)); [0.3, 0.15, 0, -0.15].forEach(function (z) { var c = new THREE.CircleGeometry(0.018, 14); c.rotateY(s * Math.PI / 2); root.add(mesh(c, M.glass, s * 0.1005, 0.03, z)); }); });
+  root.add(mesh(K3.wing([[0, 0.13, 0.17, -0.02, 0.045], [0.64, 0.14, 0.15, -0.015, 0.042]], 0), gr), mesh(K3.loft([[-0.12, 0.09, 0.03, 0.02, 0.02, 3], [0.05, 0.09, 0.075, 0.065, 0.02, 3], [0.2, 0.09, 0.05, 0.035, 0.02, 3]], 20), gr), mesh(K3.wing([[0, 0.085, -0.5, -0.6, 0.016], [0.3, 0.085, -0.5, -0.6, 0.014]], 0, true), gr));
+  [-1, 1].forEach(function (s) { var pv = new THREE.Group(); pv.position.set(s * 0.64, 0.14, 0.08); pv.add(mesh(K3.loft([[-0.17, 0, 0.032, 0.034, 0.034, 3], [-0.08, 0, 0.052, 0.055, 0.06, 3], [0.06, 0, 0.05, 0.05, 0.058, 2.8], [0.13, 0, 0.034, 0.034, 0.036, 2.2]], 20), gr), mesh(new THREE.CircleGeometry(0.03, 16).rotateY(Math.PI), M.black, 0, 0, -0.171), box(0.05, 0.02, 0.03, M.black, 0, -0.058, 0.06)); var p = propeller(0.42, 3, 0.055); p.position.z = 0.17; pv.add(p, mesh(K3.spin([[0.036, -0.045], [0.034, 0], [0.018, 0.035], [0, 0.045]], 18, 'z'), dk, 0, 0, 0.17)); A.props.push(p); root.add(pv); A.nac.push(pv);
+    root.add(mesh(K3.loft([[-0.24, -0.075, 0.02, 0.02, 0.02, 3], [-0.12, -0.075, 0.04, 0.035, 0.03, 3], [0.1, -0.075, 0.04, 0.035, 0.03, 3], [0.22, -0.075, 0.015, 0.015, 0.015, 2.5]], 16), gr, s * 0.105, 0, 0), mesh(K3.vfin([[-0.02, 0, -0.47, -0.62, 0.014], [0.2, 0, -0.52, -0.64, 0.01]]), gr, s * 0.3, 0.03, 0)); [-0.02, -0.08].forEach(function (z) { gear(root, 0.036, s * 0.14, -0.155, z, -0.08); }); });
+  gear(root, 0.03, 0.01, -0.158, 0.4, -0.06); A.elev = hinge(0, 0.085, -0.6, box(0.55, 0.01, 0.045, dk, 0, 0, -0.02)); root.add(A.elev); A.ailL = hinge(0.4, 0.13, -0.01, box(0.3, 0.012, 0.05, dk, 0, 0, -0.022)); A.ailR = hinge(-0.4, 0.13, -0.01, box(0.3, 0.012, 0.05, dk, 0, 0, -0.022)); root.add(A.ailL, A.ailR); pod(root, 0.15, -0.1, 0.25); pod(root, -0.15, -0.1, 0.25); sideDecal(root, 0.2, 0.05, 320, 80, function (c, w, h) { txt(c, 'OSPREY', w, h, 'bold 56px Arial', '#23272c'); }, 0.1015, -0.025, 0.12);
+  leds(root, 0.64, 0.2, 0.08); A.fpv = new V3(0, 0.12, 0.6); return { root: root, A: A };
 }
 
-function buildAF1() {
-  var root = new THREE.Group(), A = { props: [] };
-  var top = new THREE.CylinderGeometry(0.09, 0.09, 1.3, 20, 1, true, Math.PI / 2, Math.PI); top.rotateX(Math.PI / 2);
-  var bot = new THREE.CylinderGeometry(0.09, 0.09, 1.3, 20, 1, true, -Math.PI / 2, Math.PI); bot.rotateX(Math.PI / 2);
-  root.add(mesh(top, M.white, 0, 0, 0), mesh(bot, M.sky, 0, 0, 0));
-  root.add(box(0.182, 0.012, 1.25, M.navy, 0, 0.0, 0.0));
-  var nose = new THREE.SphereGeometry(0.09, 16, 12, 0, Math.PI * 2, 0, Math.PI / 2); nose.rotateX(Math.PI / 2); nose.scale(1, 1, 2.2); root.add(mesh(nose, M.white, 0, 0, 0.65));
-  var hump = new THREE.SphereGeometry(1, 16, 10); hump.scale(0.07, 0.06, 0.32); root.add(mesh(hump, M.white, 0, 0.07, 0.45));
-  var tail = new THREE.ConeGeometry(0.09, 0.32, 20); tail.rotateX(-Math.PI / 2); root.add(mesh(tail, M.white, 0, 0.02, -0.81));
-  root.add(box(0.1, 0.025, 0.05, M.glass, 0, 0.06, 0.76));
-  root.add(panel([[-0.98, -0.32], [-0.12, 0.2], [0.12, 0.2], [0.98, -0.32], [0.98, -0.4], [0.12, -0.12], [-0.12, -0.12], [-0.98, -0.4]], 0.03, M.white).translateY(-0.06));
-  [[0.32, 0.05], [0.6, -0.12]].forEach(function (e) { [-1, 1].forEach(function (s) { root.add(tube(0.045, 0.04, 0.2, M.silver, s * e[0], -0.12, e[1] + 0.08)); root.add(mesh(new THREE.CircleGeometry(0.04, 12), M.black, s * e[0], -0.12, e[1] + 0.181)); }); });
-  root.add(panel([[-0.36, -0.68], [-0.05, -0.5], [0.05, -0.5], [0.36, -0.68], [0.36, -0.74], [-0.36, -0.74]], 0.018, M.white).translateY(0.03));
-  A.elev = hinge(0, 0.03, -0.74, box(0.5, 0.014, 0.04, M.white, 0, 0, -0.02)); root.add(A.elev);
-  var flag = canvasTex(256, 256, function (c, w, h) {
-    c.fillStyle = '#1f3f7a'; c.fillRect(0, 0, w, h);
-    c.save(); c.translate(70, 150); for (var i = 0; i < 7; i++) { c.fillStyle = i % 2 ? '#fff' : '#c8202a'; c.fillRect(0, i * 10, 110, 10); } c.fillStyle = '#1f3f7a'; c.fillRect(0, 0, 46, 40); c.restore();
-  });
-  flag.repeat.set(1 / 0.38, 1 / 0.36); flag.offset.set(0.98 / 0.38, 0);
-  root.add(fin([[-0.6, 0.06], [-0.84, 0.06], [-0.98, 0.42], [-0.86, 0.42]], 0.016, [new THREE.MeshLambertMaterial({ map: flag }), M.navy]));
-  A.rud = hinge(0, 0.06, -0.86, box(0.012, 0.32, 0.06, M.navy, 0, 0.18, -0.03)); root.add(A.rud);
-  A.ailL = hinge(0.7, -0.06, -0.33, box(0.3, 0.018, 0.05, M.white, 0, 0, -0.025)); A.ailR = hinge(-0.7, -0.06, -0.33, box(0.3, 0.018, 0.05, M.white, 0, 0, -0.025)); root.add(A.ailL, A.ailR);
-  [-1, 1].forEach(function (s) { root.add(box(0.015, 0.14, 0.015, M.dgrey, s * 0.12, -0.15, -0.05), wheel(0.05, s * 0.12, -0.19, -0.05), wheel(0.05, s * 0.12, -0.19, 0.03)); });
-  root.add(box(0.015, 0.14, 0.015, M.dgrey, 0, -0.15, 0.5), wheel(0.045, 0, -0.19, 0.5));
-  leds(root, 0.98, -0.05, -0.36); A.fpv = new V3(0, 0.08, 0.8); return { root: root, A: A };
+function buildAF1() {   // blue and white 747
+  var root = new THREE.Group(), A = { props: [] }, wh = gloss(0xf2f3f2, 90), gy = gloss(0xb9bec4, 70);
+  var skin = canvasTex(1024, 1024, function (c, w, h) {   // x: around the body (0 = right side, 1/4 top, 1/2 left), y: nose at top
+    c.fillStyle = '#f3f4f3'; c.fillRect(0, 0, w, h); c.fillStyle = '#a9c6e0'; c.fillRect(w * 0.53, 0, w * 0.44, h); [[0, 1], [0.5, -1]].forEach(function (q) { var x = q[0] * w, d = q[1]; function R(a, b, y, H, col) { c.fillStyle = col; var x0 = x + d * a * w, x1 = x + d * b * w; c.fillRect(Math.min(x0, x1), y, Math.abs(x1 - x0), H); if (x0 < 0 || x1 < 0) c.fillRect(Math.min(x0, x1) + w, y, Math.abs(x1 - x0), H); } R(-0.032, 0.0, 0, h, '#1f3f7a'); R(0.0, 0.006, 0, h, '#c9a24a'); for (var i = 0; i < 62; i++) R(0.03, 0.043, 205 + i * 10.5, 5, '#2a3440'); [180, 420, 700, 860].forEach(function (y) { R(0.012, 0.07, y, 1.5, '#98a0a8'); R(0.012, 0.07, y + 15, 1.5, '#98a0a8'); }); });
+    c.fillStyle = '#1f3f7a'; c.fillRect(0, 0, w, 42); c.fillStyle = '#1b1f26'; });
+  var fm = new THREE.MeshPhongMaterial({ map: skin, shininess: 80, specular: 0x444444 });
+  root.add(mesh(K3.loft([[-0.98, 0.05, 0.012, 0.014, 0.014, 2], [-0.85, 0.035, 0.04, 0.045, 0.045, 2], [-0.62, 0.012, 0.075, 0.08, 0.08, 2], [-0.4, 0, 0.09, 0.092, 0.092, 2], [0.2, 0, 0.09, 0.094, 0.092, 2], [0.34, 0, 0.09, 0.118, 0.092, 2], [0.6, 0, 0.088, 0.124, 0.09, 2], [0.72, -0.004, 0.074, 0.098, 0.078, 2], [0.8, -0.012, 0.05, 0.06, 0.054, 2], [0.85, -0.02, 0.012, 0.014, 0.014, 2]].map(function (s) { return s; }), 40), fm)); skin.wrapS = THREE.RepeatWrapping;
+  [-1, 1].forEach(function (s) { [0.012, 0.034].forEach(function (x, i) { var w = box(0.019, 0.016, 0.004, M.glass, s * x, 0.083 - i * 0.004, 0.742 - i * 0.012); w.rotation.set(-0.8, s * (0.2 + i * 0.6), 0); root.add(w); }); });
+  sideDecal(root, 0.66, 0.036, 1320, 72, function (c, w, h) { txt(c, 'UNITED STATES OF AMERICA', w, h, 'bold 58px Georgia', '#1f3f7a'); }, 0.0855, 0.055, 0.02);
+  root.add(mesh(K3.wing([[0, -0.055, 0.24, -0.15, 0.05], [0.12, -0.055, 0.18, -0.14, 0.045], [0.4, -0.035, 0.0, -0.21, 0.026], [0.95, -0.005, -0.31, -0.4, 0.012], [0.98, 0.0, -0.34, -0.405, 0.006]], 0), gy)); [-1, 1].forEach(function (s) { root.add(mesh(K3.vfin([[0, 0, -0.33, -0.405, 0.007], [0.07, 0.0, -0.39, -0.43, 0.004]]), wh, s * 0.975, -0.004, 0)); [[0.32, 0.12, -0.105], [0.6, -0.04, -0.088]].forEach(function (e) { var c = cowl(0.043, 0.18, wh); c.position.set(s * e[0], e[2], e[1]); root.add(c, mesh(K3.vfin([[e[2] + 0.035, 0, e[1] + 0.05, e[1] - 0.12, 0.012], [e[2] + 0.075, 0, e[1] - 0.01, e[1] - 0.17, 0.012]]), wh, s * e[0], 0, 0), mesh(K3.spin([[0.0438, -0.012], [0.0444, 0.0], [0.0438, 0.012]], 24, 'z'), M.navy, s * e[0], e[2], e[1] + 0.055)); }); });
+  root.add(mesh(K3.wing([[0, 0.04, -0.66, -0.82, 0.02], [0.34, 0.06, -0.83, -0.9, 0.01], [0.36, 0.062, -0.86, -0.9, 0.004]], 0, true), wh)); A.elev = hinge(0, 0.05, -0.81, new THREE.Group()); root.add(A.elev); A.elev.add(mesh(K3.wing([[0.06, 0.0, -0.005, -0.04, 0.008], [0.3, 0.008, -0.07, -0.1, 0.006]], 0, true), gy));
+  root.add(mesh(K3.vfin([[0.05, 0, -0.52, -0.83, 0.022], [0.12, 0, -0.63, -0.85, 0.02], [0.4, 0, -0.86, -0.955, 0.012], [0.42, 0, -0.89, -0.96, 0.006]]), wh)); sideDecal(root, 0.13, 0.075, 260, 150, function (c, w, h) { for (var i = 0; i < 13; i++) { c.fillStyle = i % 2 ? '#fff' : '#c8202a'; c.fillRect(0, i * h / 13, w, h / 13 + 1); } c.fillStyle = '#1f3f7a'; c.fillRect(0, 0, w * 0.42, h * 7 / 13); c.fillStyle = '#fff'; for (i = 0; i < 20; i++) c.fillRect(8 + (i % 5) * 20, 8 + Math.floor(i / 5) * 18, 5, 5); }, 0.0115, 0.225, -0.79); A.rud = hinge(0, 0.08, -0.84, mesh(K3.vfin([[0.03, 0, -0.01, -0.04, 0.012], [0.28, 0, -0.09, -0.12, 0.008]]), M.navy)); root.add(A.rud);
+  A.ailL = hinge(0.72, -0.018, -0.33, box(0.2, 0.008, 0.035, gy, 0, 0, -0.012)); A.ailR = hinge(-0.72, -0.018, -0.33, box(0.2, 0.008, 0.035, gy, 0, 0, -0.012)); A.ailL.rotation.y = 0.33; A.ailR.rotation.y = -0.33; root.add(A.ailL, A.ailR);
+  [-1, 1].forEach(function (s) { [-0.09, -0.01].forEach(function (z) { [0.1, 0.15].forEach(function (x) { gear(root, 0.035, s * x, -0.205, z); }); }); rod(root, M.silver, [s * 0.125, -0.2, -0.05], [s * 0.1, -0.06, -0.05], 0.011); rod(root, M.silver, [s * 0.125, -0.2, -0.09], [s * 0.125, -0.2, -0.01], 0.008); gear(root, 0.032, s * 0.022, -0.208, 0.5); }); rod(root, M.silver, [0, -0.205, 0.5], [0, -0.07, 0.5], 0.009);
+  leds(root, 0.98, 0.0, -0.36); A.fpv = new V3(0, 0.08, 0.8); return { root: root, A: A };
 }
 
-
-function buildCivHeli() {
-  var root = new THREE.Group(), A = { props: [] };
-  var white = new THREE.MeshPhongMaterial({ color: 0xf4f5f2, shininess: 80 }), green = new THREE.MeshPhongMaterial({ color: 0x2e8b57, shininess: 60 }), blue = new THREE.MeshPhongMaterial({ color: 0x3d7fc1, shininess: 60 });
-  var tint = new THREE.MeshPhongMaterial({ color: 0x1d3346, transparent: true, opacity: 0.55, shininess: 120, specular: 0xbfdcf0 });
-  // cabin: rounded body with a big glass bubble in front
-  var body = new THREE.SphereGeometry(1, 20, 14); body.scale(0.15, 0.15, 0.26); root.add(mesh(body, white, 0, 0.02, 0.0));
-  var bubble = new THREE.SphereGeometry(1, 20, 14, 0, Math.PI * 2, 0, Math.PI * 0.62); bubble.rotateX(Math.PI / 2 + 0.25); bubble.scale(0.145, 0.15, 0.2);
-  root.add(mesh(bubble, tint, 0, 0.04, 0.14));
-  root.add(box(0.302, 0.03, 0.42, green, 0, -0.04, -0.02));                    // green belt line
-  root.add(box(0.304, 0.012, 0.42, blue, 0, -0.065, -0.02));
-  root.add(box(0.16, 0.08, 0.2, white, 0, 0.16, -0.06));                       // engine fairing
-  root.add(tube(0.012, 0.012, 0.09, lam(0x777777), 0, 0.24, -0.04).rotateX(Math.PI / 2));   // mast
-  // tail boom, fin, stabilizer
-  root.add(tube(0.035, 0.016, 0.62, white, 0, 0.05, -0.5));
-  root.add(box(0.01, 0.02, 0.6, green, 0, 0.065, -0.5));
-  root.add(fin([[-0.72, 0.04], [-0.84, 0.04], [-0.88, 0.2], [-0.8, 0.2]], 0.012, green));
-  root.add(fin([[-0.76, 0.04], [-0.84, 0.04], [-0.86, -0.06], [-0.8, -0.06]], 0.012, white));
-  root.add(panel([[-0.1, -0.68], [0.1, -0.68], [0.1, -0.72], [-0.1, -0.72]], 0.008, white).translateY(0.05));
-  // landing skids
-  [-1, 1].forEach(function (s) {
-    var sk = tube(0.012, 0.012, 0.5, lam(0x9aa0a6), s * 0.13, -0.2, 0.0); root.add(sk);
-    var tip = tube(0.012, 0.012, 0.06, lam(0x9aa0a6), s * 0.13, -0.19, 0.27); tip.rotation.x = -0.6; root.add(tip);
-    [0.1, -0.12].forEach(function (z) { var st = box(0.012, 0.12, 0.012, lam(0x9aa0a6), s * 0.11, -0.14, z); st.rotation.z = s * 0.35; root.add(st); });
-  });
-  // registration / logo
-  var logo = canvasTex(256, 64, function (c, w, h) { c.fillStyle = '#f4f5f2'; c.fillRect(0, 0, w, h); c.fillStyle = '#2e8b57'; c.font = 'bold 26px Arial'; c.textAlign = 'center'; c.fillText('CAMP CURIOSITY', w / 2, 42, w - 12); });
-  [-1, 1].forEach(function (s) { var p = new THREE.Mesh(new THREE.PlaneGeometry(0.2, 0.05), new THREE.MeshLambertMaterial({ map: logo })); p.position.set(s * 0.152, 0.05, -0.08); p.rotation.y = s * Math.PI / 2; root.add(p); });
-  // rotors (main first, tail second — same order the animation expects)
-  var r = propeller(0.8, 2, 0.05); var hold = new THREE.Group(); hold.rotation.x = -Math.PI / 2; hold.position.set(0, 0.28, -0.04); hold.add(r); root.add(hold); A.props.push(r);
-  var tr = propeller(0.12, 2); var th = new THREE.Group(); th.rotation.y = Math.PI / 2; th.position.set(0.02, 0.14, -0.86); th.add(tr); root.add(th); A.props.push(tr);
-  root.add(mesh(new THREE.SphereGeometry(0.014, 6, 6), M.ledR, 0.0, 0.2, -0.88));
+function buildCivHeli() {   // Curiosity helicopter
+  var root = new THREE.Group(), A = { props: [] }, white = gloss(0xf4f5f2, 95), green = gloss(0x2e8b57, 70), blue = gloss(0x3d7fc1, 70), metal = gloss(0x9aa0a6, 90), tan = lam(0xb89a72);
+  var tint = new THREE.MeshPhongMaterial({ color: 0x1d3346, transparent: true, opacity: 0.38, shininess: 120, specular: 0xbfdcf0 });
+  root.add(mesh(K3.loft([[-0.9, 0.055, 0.01, 0.012, 0.012, 2], [-0.36, 0.05, 0.026, 0.03, 0.03, 2.2], [-0.27, 0.035, 0.06, 0.07, 0.065, 2.4], [-0.16, 0.02, 0.125, 0.14, 0.13, 2.6], [-0.03, 0.01, 0.15, 0.16, 0.135, 2.8], [0.07, 0.005, 0.15, 0.155, 0.13, 2.8]], 32), white), mesh(K3.loft([[0.07, 0.005, 0.15, 0.02, 0.13, 2.8], [0.2, -0.01, 0.135, 0.02, 0.105, 2.6], [0.3, -0.03, 0.09, 0.015, 0.065, 2.4], [0.35, -0.04, 0.02, 0.01, 0.015, 2]], 28), green));
+  root.add(mesh(K3.loft([[0.07, 0.005, 0.1495, 0.1545, 0.01, 2.8], [0.17, 0.0, 0.14, 0.135, 0.01, 2.6], [0.27, -0.015, 0.105, 0.085, 0.01, 2.3], [0.335, -0.032, 0.045, 0.03, 0.01, 2], [0.352, -0.038, 0.01, 0.006, 0.005, 2]], 28), tint)); rod(root, white, [0, 0.158, 0.07], [0, 0.07, 0.29], 0.005); [-1, 1].forEach(function (s) { rod(root, white, [s * 0.149, 0.005, 0.075], [s * 0.07, 0.148, 0.075], 0.006); });
+  // cockpit: seats, panel, sticks, pilot-ready
+  [-1, 1].forEach(function (s) { root.add(box(0.09, 0.025, 0.09, tan, s * 0.062, 0.03, 0.12)); var b = box(0.09, 0.11, 0.022, tan, s * 0.062, 0.085, 0.077); b.rotation.x = -0.12; root.add(b); rod(root, M.black, [s * 0.062, 0.02, 0.19], [s * 0.062, 0.08, 0.175], 0.004); }); root.add(box(0.13, 0.055, 0.03, M.dgrey, 0, 0.035, 0.235)); [-0.04, 0, 0.04].forEach(function (x) { root.add(mesh(new THREE.CircleGeometry(0.013, 12).rotateY(Math.PI), M.silver, x, 0.04, 0.2185)); });
+  // doors, windows, stripes
+  [-1, 1].forEach(function (s) { var w = box(0.004, 0.075, 0.095, M.glass, s * 0.143, 0.085, -0.02); w.rotation.z = s * 0.38; root.add(w); root.add(box(0.004, 0.022, 0.2, green, s * 0.1505, -0.012, -0.03), box(0.004, 0.01, 0.2, blue, s * 0.1505, -0.034, -0.03), box(0.003, 0.13, 0.003, M.dgrey, s * 0.151, 0.01, 0.045), box(0.003, 0.13, 0.003, M.dgrey, s * 0.151, 0.01, -0.09), box(0.006, 0.006, 0.022, metal, s * 0.153, 0.032, -0.07)); });
+  root.add(mesh(K3.loft([[-0.27, 0.14, 0.03, 0.02, 0.05, 3], [-0.16, 0.16, 0.06, 0.04, 0.05, 3], [0.0, 0.165, 0.055, 0.04, 0.05, 3], [0.06, 0.155, 0.03, 0.015, 0.04, 2.6]], 20), white), mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.06, 14).rotateX(1.35), metal, 0, 0.155, -0.28)); [-1, 1].forEach(function (s) { for (var i = 0; i < 4; i++) root.add(box(0.004, 0.004, 0.05, M.dgrey, s * 0.0565, 0.15 + i * 0.011, -0.1)); }); rotorHead(root, 0, 0.27, -0.04, 0.02);
+  root.add(mesh(K3.vfin([[0.05, 0, -0.76, -0.87, 0.016], [0.2, 0, -0.85, -0.93, 0.01], [0.215, 0, -0.875, -0.93, 0.005]]), green), mesh(K3.vfin([[-0.09, 0, -0.85, -0.9, 0.006], [0.06, 0, -0.78, -0.87, 0.014]]), white), mesh(K3.wing([[0, 0.055, -0.68, -0.74, 0.01], [0.13, 0.055, -0.69, -0.735, 0.007]], 0, true), white), mesh(K3.spin([[0.0205, -0.61], [0.0175, -0.68]].reverse(), 20, 'z'), blue, 0, 0.053, 0));
+  [-1, 1].forEach(function (s) { root.add(mesh(K3.pipe([[s * 0.15, -0.21, -0.26], [s * 0.15, -0.21, 0.0], [s * 0.15, -0.21, 0.22], [s * 0.15, -0.195, 0.29], [s * 0.15, -0.16, 0.32]], 0.0095, 8), metal), box(0.03, 0.006, 0.2, M.black, s * 0.15, -0.198, 0.02)); [0.12, -0.12].forEach(function (z) { root.add(mesh(K3.pipe([[s * 0.06, -0.12, z], [s * 0.12, -0.15, z], [s * 0.15, -0.21, z]], 0.008, 8), metal)); }); });
+  sideDecal(root, 0.3, 0.036, 600, 72, function (c, w, h) { txt(c, 'CAMP CURIOSITY', w, h, 'bold 62px Arial', '#2e8b57'); }, 0.0275, 0.06, -0.5); root.add(mesh(new THREE.SphereGeometry(0.012, 10, 8), new THREE.MeshBasicMaterial({ color: 0xfff6d0 }), 0, -0.07, 0.315), mesh(new THREE.SphereGeometry(0.012, 10, 8), M.ledR, 0, -0.13, -0.02), mesh(new THREE.SphereGeometry(0.01, 8, 8), M.ledR, 0, 0.215, -0.905));
+  var r = propeller(0.8, 2, 0.05); var hold = new THREE.Group(); hold.rotation.x = -Math.PI / 2; hold.position.set(0, 0.28, -0.04); hold.add(r); root.add(hold); A.props.push(r); var tr = propeller(0.12, 2, 0.025); var th = new THREE.Group(); th.rotation.y = Math.PI / 2; th.position.set(0.022, 0.1, -0.87); th.add(tr); root.add(th); A.props.push(tr);
   A.fpv = new V3(0, 0.08, 0.2); return { root: root, A: A };
 }
 var BUILDERS = { trainer: buildTrainer, seaplane: buildSeaplane, warbird: buildWarbird, jet: buildJet, a10: buildA10, b2: buildB2, heli: buildHeli, osprey: buildOsprey, af1: buildAF1 };
@@ -1979,43 +1967,34 @@ if (TOUR) { T.heli.name = 'Curiosity Helicopter'; T.heli.sub = 'Hover, spin and 
 T.tank = { name: 'M1 Tank', sub: 'Drive it · cannon & machine gun', ch: 2, scale: 3, bottom: 0, ground: true, vmax: 13, acc: 4, wb: 0, pivot: 0.9, offroad: 1, snd: 'big' };
 T.car = { name: 'Sports Car', sub: 'Drive the roads of Doylestown', ch: 2, scale: 2, bottom: 0, ground: true, vmax: 34, acc: 8, wb: 1.35, offroad: 0.55, snd: 'prop' };
 T.moto = { name: 'Motorcycle', sub: 'Lean into the turns', ch: 2, scale: 1.1, bottom: 0, ground: true, vmax: 38, acc: 10, wb: 1.3, offroad: 0.6, snd: 'prop', lean: true };
-function wheelU(r, w, x, y, z, mat) { var g = new THREE.CylinderGeometry(r, r, w, 16); g.rotateZ(Math.PI / 2); var o = new THREE.Group(); o.position.set(x, y, z); o.add(mesh(g, mat || M.rubber)); var hub = new THREE.CylinderGeometry(r * 0.55, r * 0.55, w * 1.02, 8); hub.rotateZ(Math.PI / 2); o.add(mesh(hub, M.silver)); return o; }
+function wheelU(r, w, x, y, z, mat, o) { var t = K3.tire(r, w, 'road', M.rubber, mat || M.silver, o || { bolts: 0, spokes: 5, sw: 0.24, rim: 0.68 }); t.position.set(x, y, z); return t; }
 function buildTank() {   // 1 unit = 3 m
-  var root = new THREE.Group(), A = { props: [], wheels: [], fpv: new V3(0, 0.95, 0.4) };
-  var sand = lam(0xb8a77a), dk = lam(0x6e6448), trk = lam(0x2b2b2b);
-  root.add(box(1.0, 0.28, 2.3, sand, 0, 0.42, 0), box(1.12, 0.12, 2.1, sand, 0, 0.6, -0.05));
-  var glacis = box(1.0, 0.06, 0.45, sand, 0, 0.5, 1.2); glacis.rotation.x = -0.45; root.add(glacis);
-  [-0.5, 0.5].forEach(function (x) { root.add(box(0.26, 0.34, 2.36, trk, x, 0.2, 0)); for (var i = 0; i < 7; i++) { var w = wheelU(0.11, 0.2, x, 0.14, -0.95 + i * 0.32, dk); A.wheels.push(w); root.add(w); } });
-  var tur = new THREE.Group(); tur.position.set(0, 0.66, -0.1);
-  tur.add(box(0.82, 0.24, 1.0, sand, 0, 0.12, 0), box(0.7, 0.18, 0.4, sand, 0, 0.1, 0.62), box(0.16, 0.1, 0.16, dk, 0.2, 0.3, -0.1), box(0.06, 0.12, 0.06, M.black, -0.22, 0.32, 0.1));
-  var gun = tube(0.045, 0.04, 1.5, dk, 0, 0.13, 1.45); tur.add(gun, tube(0.07, 0.07, 0.2, dk, 0, 0.13, 0.85));
-  root.add(tur); A.turret = tur;
-  return { root: root, A: A };
+  var root = new THREE.Group(), A = { props: [], wheels: [], fpv: new V3(0, 0.95, 0.4) }, sand = gloss(0xb8a77a, 20), dk = lam(0x6e6448), trk = lam(0x2b2b2b);
+  root.add(mesh(K3.loft([[-1.15, 0.45, 0.36, 0.14, 0.16, 8], [0.7, 0.45, 0.36, 0.14, 0.22, 8], [1.12, 0.45, 0.36, 0.06, 0.16, 8], [1.24, 0.42, 0.35, 0.02, 0.06, 8]], 24), sand), box(1.14, 0.05, 2.15, sand, 0, 0.55, -0.08)); [-1, 1].forEach(function (s) {
+    var x = s * 0.5; for (var k = 0; k < 7; k++) root.add(box(0.025, 0.17, 0.285, sand, s * 0.6, 0.46, -0.98 + k * 0.3));       // side skirts
+    var L = [], N = 46; for (k = 0; k < N; k++) { var t = k / N * 2, y, z, a; if (t < 0.86) { z = -0.95 + t / 0.86 * 1.9; y = 0.035; a = 0; } else if (t < 1) { a = -(t - 0.86) / 0.14 * Math.PI; z = 0.95 + Math.sin(-a) * 0.15; y = 0.2 - Math.cos(a) * 0.165; } else if (t < 1.86) { z = 0.95 - (t - 1) / 0.86 * 1.9; y = 0.365; a = 0; } else { a = -(t - 1.86) / 0.14 * Math.PI; z = -0.95 - Math.sin(-a) * 0.15; y = 0.2 + Math.cos(a) * 0.165; } var g = new THREE.BoxGeometry(0.22, 0.035, 0.082); g.rotateX(a); g.translate(x, y, z); L.push(g); var p = new THREE.BoxGeometry(0.2, 0.02, 0.03); p.rotateX(a); p.translate(x, y + (y < 0.2 ? -0.02 : 0.02), z); L.push(p); } root.add(mesh(K3.merge(L), trk));
+    for (var i = 0; i < 7; i++) { var w = wheelU(0.125, 0.17, x, 0.175, -0.78 + i * 0.26, sand, { bolts: 6, rim: 0.74, boltMat: dk }); A.wheels.push(w); root.add(w); } [-0.95, 0.95].forEach(function (z) { var w2 = wheelU(0.13, 0.15, x, 0.2, z, dk, { bolts: 0, spokes: 8, sw: 0.2, rim: 0.8 }); A.wheels.push(w2); root.add(w2); }); root.add(box(0.1, 0.07, 0.03, M.black, s * 0.42, 0.52, 1.2), box(0.07, 0.045, 0.02, lam(0xfff6c8), s * 0.42, 0.52, 1.215)); });
+  for (var v = 0; v < 8; v++) root.add(box(0.6, 0.012, 0.025, dk, 0, 0.585, -0.75 - v * 0.045));
+  var tur = new THREE.Group(); tur.position.set(0, 0.66, -0.1); tur.add(mesh(K3.loft([[-0.62, 0.1, 0.36, 0.1, 0.09, 9], [-0.1, 0.1, 0.42, 0.14, 0.1, 9], [0.35, 0.1, 0.4, 0.12, 0.1, 9], [0.78, 0.09, 0.2, 0.06, 0.08, 7]], 24), sand), mesh(new THREE.CylinderGeometry(0.4, 0.42, 0.08, 28), dk, 0, -0.04, 0), mesh(new THREE.CylinderGeometry(0.12, 0.13, 0.06, 20), dk, 0.2, 0.26, -0.05), mesh(new THREE.CylinderGeometry(0.1, 0.1, 0.04, 20), dk, -0.2, 0.25, -0.02), box(0.12, 0.12, 0.14, dk, 0.16, 0.27, 0.28), box(0.09, 0.07, 0.01, M.glass, 0.16, 0.28, 0.352));
+  rod(tur, M.black, [0.2, 0.33, 0.0], [0.2, 0.36, 0.42], 0.014); tur.add(box(0.05, 0.06, 0.16, M.black, 0.2, 0.33, 0.0)); rod(tur, M.black, [-0.3, 0.2, -0.5], [-0.32, 0.95, -0.56], 0.006); [-1, 1].forEach(function (s) { for (var i = 0; i < 6; i++) { var c = mesh(new THREE.CylinderGeometry(0.022, 0.022, 0.1, 10), dk, s * (0.4 + (i % 2) * 0.03), 0.16 + (i > 2 ? 0.05 : 0), 0.3 + (i % 3) * 0.055); c.rotation.set(0.9, 0, -s * 0.5); tur.add(c); } tur.add(box(0.06, 0.14, 0.5, dk, s * 0.42, 0.1, -0.42)); });
+  tur.add(mesh(K3.spin([[0.1, 0.55], [0.09, 0.78], [0.05, 0.86], [0.045, 1.25], [0.066, 1.27], [0.068, 1.5], [0.045, 1.53], [0.038, 2.18], [0.046, 2.19], [0.046, 2.25], [0.028, 2.25]], 22, 'z'), dk, 0, 0.11, 0), mesh(new THREE.CircleGeometry(0.03, 14), M.black, 0, 0.11, 2.245)); root.add(tur); A.turret = tur; return { root: root, A: A };
 }
-function buildCar(col) {   // 1 unit = 2 m — sports car
-  var root = new THREE.Group(), A = { props: [], wheels: [], fw: [], fpv: new V3(0, 0.55, 0.1) };
-  var red = new THREE.MeshPhongMaterial({ color: col || 0xc8102e, shininess: 90, specular: 0x666666 });
-  root.add(box(0.9, 0.22, 2.2, red, 0, 0.3, 0), box(0.86, 0.06, 0.7, red, 0, 0.44, 0.72));
-  var cab = box(0.78, 0.22, 0.95, M.glass, 0, 0.52, -0.1); root.add(cab, box(0.8, 0.04, 0.7, red, 0, 0.64, -0.18));
-  root.add(box(0.2, 0.06, 0.02, lam(0xfff6c8), 0.3, 0.33, 1.105), box(0.2, 0.06, 0.02, lam(0xfff6c8), -0.3, 0.33, 1.105), box(0.22, 0.05, 0.02, M.ledR, 0.3, 0.36, -1.105), box(0.22, 0.05, 0.02, M.ledR, -0.3, 0.36, -1.105));
-  root.add(box(0.8, 0.04, 0.12, M.black, 0, 0.56, -1.05));
-  [[0.44, 0.7], [-0.44, 0.7], [0.44, -0.7], [-0.44, -0.7]].forEach(function (p, i) { var w = wheelU(0.18, 0.14, p[0], 0.18, p[1]); A.wheels.push(w); if (i < 2) A.fw.push(w); root.add(w); });
-  return { root: root, A: A };
+function buildCar(col) {   // 1 unit = 2 m, sports car
+  var root = new THREE.Group(), A = { props: [], wheels: [], fw: [], fpv: new V3(0, 0.55, 0.1) }, red = gloss(col || 0xc8102e, 95), sil = M.silver;
+  root.add(mesh(K3.loft([[-1.12, 0.32, 0.38, 0.12, 0.14, 5], [-1.02, 0.31, 0.44, 0.16, 0.18, 5], [-0.6, 0.29, 0.47, 0.18, 0.18, 5], [0, 0.28, 0.46, 0.15, 0.17, 5], [0.45, 0.28, 0.465, 0.15, 0.17, 4.6], [0.85, 0.26, 0.45, 0.1, 0.16, 4], [1.06, 0.24, 0.4, 0.05, 0.12, 3.6], [1.13, 0.22, 0.3, 0.02, 0.06, 3]], 36), red), mesh(K3.loft([[-0.82, 0.42, 0.3, 0.01, 0.02, 4], [-0.5, 0.42, 0.355, 0.13, 0.02, 3.4], [-0.15, 0.42, 0.365, 0.175, 0.02, 3.4], [0.05, 0.42, 0.36, 0.165, 0.02, 3.4], [0.46, 0.42, 0.33, 0.008, 0.02, 4]], 28), M.glass), mesh(K3.loft([[-0.52, 0.5, 0.3, 0.05, 0.01, 3.4], [-0.15, 0.5, 0.31, 0.102, 0.01, 3.4], [0.03, 0.5, 0.3, 0.092, 0.01, 3.4]], 24), red));
+  [-1, 1].forEach(function (s) { rod(root, red, [s * 0.335, 0.43, 0.4], [s * 0.28, 0.575, 0.04], 0.013); rod(root, red, [s * 0.35, 0.44, -0.3], [s * 0.3, 0.575, -0.3], 0.014); [0.7, -0.7].forEach(function (z) { var a = new THREE.TorusGeometry(0.208, 0.026, 8, 24, Math.PI); a.rotateY(Math.PI / 2); root.add(mesh(a, red, s * 0.455, 0.18, z)); var w = new THREE.CircleGeometry(0.208, 24, 0, Math.PI); w.rotateY(s * Math.PI / 2); root.add(mesh(w, M.black, s * 0.4705, 0.18, z)); }); var hl = box(0.16, 0.035, 0.12, lam(0xfff6c8), s * 0.3, 0.3, 1.0); hl.rotation.set(0.35, s * 0.35, 0); root.add(hl); root.add(box(0.2, 0.05, 0.03, M.ledR, s * 0.26, 0.37, -1.125), box(0.02, 0.09, 0.2, M.black, s * 0.468, 0.27, -0.38), box(0.004, 0.17, 0.004, M.black, s * 0.4685, 0.28, 0.3), box(0.004, 0.17, 0.004, M.black, s * 0.4685, 0.28, -0.24), box(0.03, 0.05, 0.05, red, s * 0.42, 0.48, 0.3), mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.08, 14).rotateX(Math.PI / 2), sil, s * 0.14, 0.2, -1.13)); rod(root, M.black, [s * 0.3, 0.42, -1.0], [s * 0.32, 0.56, -1.06], 0.012); });
+  root.add(mesh(K3.wing([[0, 0.57, -0.98, -1.12, 0.02], [0.44, 0.57, -0.98, -1.12, 0.02]], 0), M.black), box(0.5, 0.06, 0.04, M.black, 0, 0.19, 1.115), box(0.76, 0.02, 0.1, M.black, 0, 0.115, 1.06), box(0.7, 0.07, 0.05, M.black, 0, 0.2, -1.105), box(0.24, 0.05, 0.005, M.white, 0, 0.31, -1.127)); [-0.06, 0.06].forEach(function (x) { var st = decal(0.07, 0.5, 8, 8, function (c) { c.fillStyle = '#fff'; c.fillRect(0, 0, 8, 8); }); st.rotation.x = -Math.PI / 2 + 0.115; st.position.set(x, 0.404, 0.68); root.add(st); });
+  [[0.44, 0.7], [-0.44, 0.7], [0.44, -0.7], [-0.44, -0.7]].forEach(function (p, i) { var w = wheelU(0.18, 0.14, p[0], 0.18, p[1]); A.wheels.push(w); if (i < 2) A.fw.push(w); root.add(w); }); return { root: root, A: A };
 }
-function buildMoto() {   // 1 unit = 1.1 m — sport bike with rider
-  var root = new THREE.Group(), A = { props: [], wheels: [], fw: [], fpv: new V3(0, 1.25, 0.2) };
-  var lean = new THREE.Group(); root.add(lean); A.lean = lean;
-  var blue = new THREE.MeshPhongMaterial({ color: 0x1f5fd1, shininess: 90, specular: 0x777777 });
-  var fwG = new THREE.Group(); fwG.position.set(0, 0.3, 0.7); var fw = wheelU(0.3, 0.1, 0, 0, 0); fwG.add(fw, box(0.04, 0.5, 0.04, M.silver, 0.07, 0.22, -0.06), box(0.04, 0.5, 0.04, M.silver, -0.07, 0.22, -0.06), box(0.5, 0.04, 0.04, M.black, 0, 0.55, -0.12)); lean.add(fwG);
-  var rw = wheelU(0.3, 0.14, 0, 0.3, -0.62); lean.add(rw); A.wheels.push(fw, rw); A.fw.push(fwG); A.steerGroup = fwG;
-  lean.add(box(0.22, 0.24, 0.9, blue, 0, 0.56, 0.05), box(0.26, 0.2, 0.36, blue, 0, 0.72, 0.3), box(0.2, 0.08, 0.4, M.black, 0, 0.74, -0.2), box(0.1, 0.1, 0.5, M.silver, 0.12, 0.32, -0.35));
-  var ws = box(0.2, 0.14, 0.02, M.glass, 0, 0.88, 0.5); ws.rotation.x = -0.5; lean.add(ws);
-  // rider
-  var jk = lam(0x22252b), hm = new THREE.MeshPhongMaterial({ color: 0xf2f2f2, shininess: 80 });
-  var torso = box(0.3, 0.42, 0.22, jk, 0, 1.0, -0.05); torso.rotation.x = 0.55; lean.add(torso);
-  lean.add(mesh(new THREE.SphereGeometry(0.14, 12, 10), hm, 0, 1.25, 0.12), box(0.1, 0.1, 0.4, jk, 0.14, 0.75, -0.1), box(0.1, 0.1, 0.4, jk, -0.14, 0.75, -0.1));
-  [-1, 1].forEach(function (s) { var arm = box(0.07, 0.07, 0.42, jk, s * 0.17, 0.98, 0.26); arm.rotation.x = 0.5; lean.add(arm); });
-  return { root: root, A: A };
+function buildMoto() {   // 1 unit = 1.1 m, sport bike with rider
+  var root = new THREE.Group(), A = { props: [], wheels: [], fw: [], fpv: new V3(0, 1.25, 0.2) }, lean = new THREE.Group(); root.add(lean); A.lean = lean; var blue = gloss(0x1f5fd1, 95), jk = lam(0x22252b), hm = gloss(0xf2f2f2, 95), fr = gloss(0x3a3d42, 60);
+  var fwG = new THREE.Group(); fwG.position.set(0, 0.3, 0.7); var o = { bolts: 0, spokes: 6, sw: 0.14, rim: 0.76 }, fw = wheelU(0.3, 0.11, 0, 0, 0, fr, o); fwG.add(fw); [-1, 1].forEach(function (s) { rod(fwG, M.silver, [s * 0.075, 0, 0], [s * 0.075, 0.56, -0.2], 0.018); rod(fwG, blue, [s * 0.075, 0.3, -0.107], [s * 0.075, 0.6, -0.214], 0.026); var d = new THREE.CylinderGeometry(0.13, 0.13, 0.006, 24); d.rotateZ(Math.PI / 2); fwG.add(mesh(d, M.silver, s * 0.062, 0, 0), box(0.03, 0.08, 0.05, M.ledR, s * 0.065, 0.05, -0.12), mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.1, 10).rotateZ(Math.PI / 2), M.black, s * 0.22, 0.58, -0.24)); }); rod(fwG, M.black, [-0.26, 0.58, -0.24], [0.26, 0.58, -0.24], 0.012); fwG.add(mesh(K3.fender(0.31, 0.12, 60, 150, 0.03), blue)); lean.add(fwG);
+  var rw = wheelU(0.3, 0.16, 0, 0.3, -0.62, fr, o); lean.add(rw); A.wheels.push(fw, rw); A.fw.push(fwG); A.steerGroup = fwG;
+  lean.add(mesh(K3.loft([[0.2, 0.68, 0.13, 0.13, 0.2, 2.8], [0.4, 0.72, 0.15, 0.15, 0.26, 2.8], [0.6, 0.72, 0.12, 0.12, 0.2, 2.6], [0.72, 0.68, 0.05, 0.05, 0.08, 2.2]], 24), blue), mesh(K3.loft([[-0.12, 0.74, 0.08, 0.05, 0.06, 2.6], [0.06, 0.78, 0.13, 0.09, 0.1, 2.6], [0.26, 0.78, 0.11, 0.07, 0.1, 2.6]], 20), blue), mesh(K3.loft([[-0.42, 0.78, 0.1, 0.05, 0.05, 3], [-0.12, 0.74, 0.11, 0.05, 0.06, 3]], 18), jk), mesh(K3.loft([[-0.78, 0.92, 0.025, 0.03, 0.03, 2.4], [-0.55, 0.84, 0.08, 0.06, 0.07, 2.6], [-0.35, 0.78, 0.1, 0.05, 0.08, 2.8]], 18), blue), box(0.24, 0.26, 0.36, fr, 0, 0.42, 0.1), box(0.1, 0.05, 0.03, M.ledR, 0, 0.9, -0.77)); [-1, 1].forEach(function (s) { var h = box(0.07, 0.045, 0.03, lam(0xfff6c8), s * 0.05, 0.7, 0.7); h.rotation.y = s * 0.4; lean.add(h); rod(lean, M.silver, [s * 0.08, 0.36, -0.05], [s * 0.09, 0.3, -0.62], 0.028); for (var i = 0; i < 4; i++) lean.add(box(0.26, 0.008, 0.2, M.silver, 0, 0.42 + i * 0.03, 0.12)); rod(lean, M.black, [s * 0.12, 0.92, 0.42], [s * 0.24, 0.96, 0.42], 0.008); lean.add(box(0.09, 0.05, 0.02, M.black, s * 0.27, 0.97, 0.42)); });
+  lean.add(mesh(K3.pipe([[0.06, 0.3, 0.3], [0.1, 0.18, 0.1], [0.12, 0.24, -0.2], [0.14, 0.34, -0.4]], 0.024, 10), M.silver), mesh(new THREE.CylinderGeometry(0.05, 0.06, 0.36, 18).rotateX(1.35), M.silver, 0.15, 0.42, -0.56)); var ws = mesh(K3.loft([[0.42, 0.86, 0.1, 0.12, 0.01, 2.4], [0.56, 0.82, 0.09, 0.06, 0.01, 2.4], [0.64, 0.78, 0.04, 0.02, 0.01, 2]], 16), M.glass); lean.add(ws);
+  // rider: tucked, rounded limbs
+  function limb(a, b, r) { rod(lean, jk, a, b, r); lean.add(mesh(new THREE.SphereGeometry(r, 12, 8), jk, a[0], a[1], a[2]), mesh(new THREE.SphereGeometry(r, 12, 8), jk, b[0], b[1], b[2])); } var tr = mesh(K3.loft([[-0.24, 0, 0.13, 0.1, 0.1, 2.6], [0.0, 0.02, 0.14, 0.11, 0.1, 2.6], [0.2, 0.02, 0.18, 0.1, 0.09, 2.6], [0.27, 0.01, 0.1, 0.05, 0.05, 2.4]], 20), jk, 0, 1.02, -0.03); tr.rotation.x = -0.85; lean.add(tr); [-1, 1].forEach(function (s) { limb([s * 0.17, 1.17, 0.12], [s * 0.25, 0.98, 0.26], 0.05); limb([s * 0.25, 0.98, 0.26], [s * 0.21, 0.9, 0.45], 0.042); limb([s * 0.09, 0.84, -0.2], [s * 0.18, 0.68, 0.14], 0.075); limb([s * 0.18, 0.68, 0.14], [s * 0.15, 0.4, -0.14], 0.055); lean.add(box(0.08, 0.07, 0.2, M.black, s * 0.16, 0.36, -0.09), mesh(new THREE.SphereGeometry(0.045, 10, 8), M.black, s * 0.21, 0.895, 0.46)); });
+  var hd = new THREE.SphereGeometry(0.14, 20, 14); hd.scale(0.92, 1, 1.1); lean.add(mesh(hd, hm, 0, 1.31, 0.24)); var vz = new THREE.SphereGeometry(0.142, 18, 8, Math.PI * 0.12, Math.PI * 0.76, 1.15, 0.6); vz.scale(0.93, 1, 1.12); lean.add(mesh(vz, M.glass, 0, 1.31, 0.243), box(0.03, 0.02, 0.2, blue, 0, 1.448, 0.23)); return { root: root, A: A };
 }
 BUILDERS.tank = buildTank; BUILDERS.car = function () { return buildCar(); }; BUILDERS.moto = buildMoto;
 
@@ -2028,12 +2007,12 @@ function buildShuttle() {
   var orb = new THREE.Group(); root.add(orb);
   // orbiter (nose +z), sits above the tank: belly faces -y
   var fus = tube(2.6, 2.6, 26, wh, 0, 3.4, 0); orb.add(fus);
-  var nose = new THREE.Mesh(new THREE.ConeGeometry(2.6, 6, 18).rotateX(Math.PI / 2), wh); nose.position.set(0, 3.4, 16); orb.add(nose);
+  var nose = new THREE.Mesh(GFX.KIT.spin([[2.6, -3], [2.45, -1], [2.0, 1], [1.2, 2.5], [0.4, 3.2], [0, 3.3]], 28, 'z'), wh); nose.position.set(0, 3.4, 16); orb.add(nose);
   orb.add(box(5, 1.2, 26, blk, 0, 1.2, 0));                                              // black belly tiles
   orb.add(mesh(new THREE.ConeGeometry(2.62, 2.2, 18).rotateX(Math.PI / 2), blk, 0, 2.2, 17.5).translateY(0));
-  var wing = panel([[-12, -12], [12, -12], [2.5, 10], [-2.5, 10]], 0.5, wh); wing.position.set(0, 1.6, -3); orb.add(wing);
+  var wing = mesh(GFX.KIT.wing([[2.2, 0, 13, -12, 1.3], [5, 0, 2, -12, 1.1], [12, 0, -8, -12.4, 0.6]], 0), wh); wing.position.set(0, 1.6, -3); orb.add(wing);
   var wingB = panel([[-12.1, -12.1], [12.1, -12.1], [2.5, 10.2], [-2.5, 10.2]], 0.3, blk); wingB.position.set(0, 1.3, -3); orb.add(wingB);
-  var fin2 = fin([[-13, 4], [-6, 4], [-11, 15], [-14, 15]], 0.6, wh); fin2.position.set(0, 2, 0); orb.add(fin2);
+  var fin2 = mesh(GFX.KIT.vfin([[4, 0, -6, -13, 0.8], [15, 0, -11, -14.4, 0.45]]), wh); fin2.position.set(0, 2, 0); orb.add(fin2);
   [-1.6, 1.6].forEach(function (x) { orb.add(tube(1.1, 1.1, 5, wh, x * 1.4, 5.6, -11)); });           // OMS pods
   var nz = [[0, 5.0, -14], [-1.6, 2.6, -14], [1.6, 2.6, -14]].map(function (p) { var m = tube(0.8, 1.3, 2.4, gry, p[0], p[1], p[2]); orb.add(m); return m; });
   var wnd = box(3, 0.6, 1.2, M.glass, 0, 5.5, 13); wnd.rotation.x = 0.35; orb.add(wnd);
@@ -2044,8 +2023,8 @@ function buildShuttle() {
   // gear (down for landing)
   A.gear = new THREE.Group(); [[0, 9], [-3, -6], [3, -6]].forEach(function (p) { A.gear.add(box(0.3, 2.2, 0.3, gry, p[0], -0.1, p[1]), wheel(0.6, p[0], -1.2, p[1])); }); A.gear.children.forEach(function (c) { if (c.geometry && c.geometry.type === 'CylinderGeometry') c.scale.set(1, 6, 1); }); orb.add(A.gear); A.gear.visible = false;
   // external tank + solid rocket boosters (the tank is under the belly: -y)
-  var et = new THREE.Group(); et.add(tube(4.2, 4.2, 40, org, 0, -5.5, -3)); var etn = new THREE.Mesh(new THREE.ConeGeometry(4.2, 9, 20).rotateX(Math.PI / 2), org); etn.position.set(0, -5.5, 21.5); et.add(etn); root.add(et);
-  var srbs = [-1, 1].map(function (s) { var g = new THREE.Group(); g.add(tube(1.9, 1.9, 40, wh, s * 6.3, -5.5, -5)); var c = new THREE.Mesh(new THREE.ConeGeometry(1.9, 5, 16).rotateX(Math.PI / 2), wh); c.position.set(s * 6.3, -5.5, 17.5); g.add(c);
+  var et = new THREE.Group(); et.add(tube(4.2, 4.2, 40, org, 0, -5.5, -3)); for (var rb = 0; rb < 14; rb++) et.add(mesh(new THREE.TorusGeometry(4.2, 0.1, 6, 40), org, 0, -5.5, -21 + rb * 2.9)); var etn = new THREE.Mesh(GFX.KIT.spin([[4.2, -4.5], [4.0, -2], [3.2, 1], [1.9, 3.3], [0.7, 4.7], [0, 5.2]], 32, 'z'), org); etn.position.set(0, -5.5, 21.5); et.add(etn); root.add(et);
+  var srbs = [-1, 1].map(function (s) { var g = new THREE.Group(); g.add(tube(1.9, 1.9, 40, wh, s * 6.3, -5.5, -5)); [-24, -14, -4, 6, 14].forEach(function (z) { g.add(mesh(new THREE.TorusGeometry(1.92, 0.13, 6, 32), z === 14 ? blk : gry, s * 6.3, -5.5, z)); }); var c = new THREE.Mesh(new THREE.ConeGeometry(1.9, 5, 16).rotateX(Math.PI / 2), wh); c.position.set(s * 6.3, -5.5, 17.5); g.add(c);
     g.add(tube(1.9, 2.6, 3, blk, s * 6.3, -5.5, -26.4)); root.add(g); return g; });
   [et].concat(srbs).forEach(function (o) { o.userData.home = { p: o.position.clone(), q: o.quaternion.clone() }; });
   A.et = et; A.srbs = srbs; A.nozzles = nz;
@@ -2187,7 +2166,7 @@ var PLANES = TOUR ? ['trainer', 'jet', 'heli'] : ['trainer', 'seaplane', 'warbir
 var models = {};
 if (TOUR) BUILDERS.heli = buildCivHeli;
 scene.traverse(function (o) { if (o.isMesh && !o.material.isShaderMaterial && o !== water) o.receiveShadow = true; });
-PLANES.forEach(function (k) { var m = BUILDERS[k](); GFX.upgrade(m.root); m.root.scale.setScalar(T[k].scale); m.root.visible = false; scene.add(m.root); models[k] = m; });
+PLANES.forEach(function (k) { var m = BUILDERS[k](); GFX.upgrade(m.root); GFX.KIT.compact(m.root, m.A); m.root.scale.setScalar(T[k].scale); m.root.visible = false; scene.add(m.root); models[k] = m; });
 
 var shadow = new THREE.Mesh(new THREE.CircleGeometry(0.7, 24), new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.3, depthWrite: false }));
 shadow.rotation.x = -Math.PI / 2; scene.add(shadow);
