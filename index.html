@@ -1411,7 +1411,7 @@ var PHYS = (function () {
         if (up.y < -0.1) { S.state = 'flip'; return 'flip'; }
       } else {
         acc.y += depth * 260 - v.y * 16;
-        var rollf = T.hull ? 0.5 : hover ? 2 : 0.12;
+        var rollf = T.hull ? 0.14 : hover ? 2 : 0.12;
         acc.addScaledVector(fwd, -vF * rollf - clamp(vF * 4, -0.5, 0.5));
         acc.addScaledVector(left, -vS * 10);
         if (depth > 0.6 && V > 3) { S.state = 'crash'; return 'crash'; }
@@ -2777,7 +2777,7 @@ function autopilot() {
   var o = { thr: 0.6, steer: 0, elev: 0, rud: 0 }, Tt = T[S.type];
   tmpF.set(0, 0, 1).applyQuaternion(S.q);
   var hdg = Math.atan2(tmpF.x, tmpF.z), V = S.vel.length(), agl = S.pos.y - Tt.bottom - G(S.pos.x, S.pos.z);
-  var tx, ty, tz, landing = ringRun.done;
+  var tx, ty, tz, landing = ringRun.done || ringRun.idx > TOUR_STOPS.length;
   if (S.onSurface && !landing) { o.thr = 1; o.elev = V > 10 ? 0.35 : 0; return o; }
   if (landing) {
     var rl = PHYS.rwyLocal(S.pos.x, S.pos.z), tdU = RWY.len / 2 - 70, dist = rl.u - tdU;
